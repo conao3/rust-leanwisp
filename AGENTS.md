@@ -74,8 +74,9 @@ group or line break.
 A theorem counts when it rules out a broken implementation. `audit/` is a Lake
 package that runs [leanassay](https://github.com/conao3/lean-leanassay) on the
 generated functions Rust calls: `#assay` breaks each function in small ways and
-runs the theorems about it on the broken versions. `lake -d audit build --wfail`
-fails when a function has no theorem, when no broken version of it is refuted,
+runs the theorems about it on the broken versions. `make audit`
+(`lake -d audit build --wfail`) runs on the developer's machine after a change to a
+generated function or a theorem. It fails when a function has no theorem, when no broken version of it is refuted,
 when a broken version satisfies every theorem but changes the output (a hole), or
 when no input satisfies a theorem's hypotheses. It covers `entry`, `locate`,
 `validWidth`, `lineWidth`, `jobs`, `workers`, `writable`, `writes`, `status`,
@@ -156,12 +157,12 @@ artifacts; it does not belong in the default `make check`.
   `LEANFRAN_OFFLINE=1` and uses the committed cache only.
 - `nix develop --command make check`: `nix fmt -- --ci`, Clippy,
   `lake -d lean build --wfail` (the theorems; a warning or a `sorry` fails),
-  `lake -d audit build --wfail` (the audit of the theorems with leanassay; Lake
-  fetches leanassay and plausible at the revisions of `audit/lake-manifest.json`),
   the comparison of `.leanfran/cache/` and `lean/` with what the build generated, and
   `cargo test` (the comparisons with the Lean definitions, 100,000-element inputs
   to the generated functions on a worker's stack, and the formatter tests of `tests/format.rs`, which run the
   adapter).
+- `nix develop --command make audit`: the audit of the theorems with leanassay; Lake
+  fetches leanassay and plausible at the revisions of `audit/lake-manifest.json`.
 - `nix build`: the package with the adapter; its check phase runs the same tests.
   `result/bin/leanwisp source format-source --file <file>` exercises the installed
   binary.

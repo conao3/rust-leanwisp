@@ -204,7 +204,8 @@ supported; Linux is tested, and the Nix flake also declares aarch64-darwin.
 ## Development
 
 ```sh
-nix develop --command make check  # rustfmt/nixfmt/ruff, clippy, Lean theorems and their audit, generated code, all tests
+nix develop --command make check  # rustfmt/nixfmt/ruff, clippy, Lean theorems, generated code, all tests
+nix develop --command make audit  # leanassay on the theorems
 nix build                       # packaged application and integration tests
 nix run . -- --version
 ```
@@ -214,8 +215,8 @@ Enable the optional pre-commit hook with `git config core.hooksPath .githooks`.
 the dev shell regenerates them on `cargo build`, and `make check` fails when the
 committed files differ. `audit/` runs
 [leanassay](https://github.com/conao3/lean-leanassay) on the generated functions:
-`make check` fails when a broken version of one of them satisfies every theorem
-about it.
+`make audit` fails when a broken version of one of them satisfies every theorem
+about it. Run it after changing one of these functions or its theorems.
 Tests include golden layouts for each rule above, narrow and wide widths,
 literal and comment preservation, per-command fallbacks and opt-out markers,
 150 declarations, Lake-local notation, CLI write/check/`--paths` behavior,
