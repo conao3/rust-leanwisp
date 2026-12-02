@@ -31,6 +31,8 @@ spacing, indentation and line wrapping into 1 canonical layout. It supports Lean
 4.35.0, standard library and Lake dependency imports (Mathlib included), and local
 notation, macro and elab declarations.
 
+The name pairs `Lean` with `wisp`, a small guiding light (a sibling of [Leansail](https://github.com/conao3/rust-leansail), [Leankeel](https://github.com/conao3/rust-leankeel) and [Leanwake](https://github.com/conao3/rust-leanwake)), keeping source formatting quiet and unobtrusive.
+
 ## Usage
 
 ```sh
