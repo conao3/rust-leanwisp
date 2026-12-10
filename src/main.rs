@@ -177,6 +177,10 @@ fn lean_path(dir: &Path) -> Option<String> {
     Some(path)
 }
 
+fn cache_version() -> &'static str {
+    concat!(env!("CARGO_PKG_VERSION"), "+", env!("LEANWISP_BUILD_ID"))
+}
+
 fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathBuf> {
     let root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -211,7 +215,7 @@ fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathB
         imports.push((module, stamp));
     }
     let hash = leanwisp::cache::key(
-        env!("CARGO_PKG_VERSION"),
+        cache_version(),
         &std::env::var("LEANWISP_SYNTAX").unwrap_or_default(),
         width,
         source,
@@ -512,5 +516,20 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn cache_key_version_includes_build_id() {
+        let pkg_version = env!("CARGO_PKG_VERSION");
+        let version = super::cache_version();
+        let build_id = version
+            .strip_prefix(&format!("{pkg_version}+"))
+            .expect("cache version should include +<build_id>");
+        assert!(!build_id.is_empty());
+        assert_ne!(version, pkg_version);
+        assert_ne!(
+            leanwisp::cache::key(version, "", 100, "def a := 1\n", vec![]),
+            leanwisp::cache::key(pkg_version, "", 100, "def a := 1\n", vec![]),
+        );
     }
 }
