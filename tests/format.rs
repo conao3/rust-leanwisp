@@ -156,7 +156,9 @@ fn cli_and_lake_project() {
     let source = "import Support\n#check answer!\ndef x:Nat:=3\n";
     std::fs::write(&file, source).unwrap();
     let binary = env!("CARGO_BIN_EXE_leanwisp");
+    let cache = dir.join("cache");
     let check = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
         .args(["source", "check-source", "--file"])
         .arg(&file)
         .output()
@@ -169,6 +171,7 @@ fn cli_and_lake_project() {
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
     let write = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
         .args(["source", "format-source", "--file"])
         .arg(&file)
         .arg("--write")
@@ -180,6 +183,7 @@ fn cli_and_lake_project() {
         String::from_utf8_lossy(&write.stderr)
     );
     let check = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
         .args(["source", "check-source", "--file"])
         .arg(&file)
         .output()
@@ -190,6 +194,7 @@ fn cli_and_lake_project() {
         String::from_utf8_lossy(&check.stderr)
     );
     let relative = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
         .args(["source", "check-source", "--file", "Example.lean"])
         .current_dir(&dir)
         .output()
@@ -206,6 +211,7 @@ fn cli_and_lake_project() {
     ] {
         assert!(
             Command::new(binary)
+                .env("XDG_CACHE_HOME", &cache)
                 .args(args)
                 .output()
                 .unwrap()
@@ -215,6 +221,7 @@ fn cli_and_lake_project() {
     }
     assert_eq!(
         Command::new(binary)
+            .env("XDG_CACHE_HOME", &cache)
             .args(["source", "format-source"])
             .output()
             .unwrap()
@@ -465,7 +472,9 @@ fn cli_formats_paths_with_project_config() {
     std::fs::write(dir.join("src/B.lean"), "def b : Nat := 2\n").unwrap();
     std::fs::write(dir.join("src/.hidden/C.lean"), "def   c:Nat:=3\n").unwrap();
     let binary = env!("CARGO_BIN_EXE_leanwisp");
+    let cache = dir.join("cache");
     let check = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
         .args(["source", "check-source", "--paths"])
         .arg(dir.join("src"))
         .output()
@@ -477,6 +486,7 @@ fn cli_formats_paths_with_project_config() {
     assert_eq!(files[0]["Changed"], true, "{report}");
     assert_eq!(files[1]["Changed"], false, "{report}");
     let write = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
         .args(["source", "format-source", "--write", "--paths"])
         .arg(dir.join("src"))
         .output()
