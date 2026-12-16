@@ -36,6 +36,12 @@ fn emit_build_id() {
     if adapter.is_file() {
         files.push(adapter);
     }
+    files.extend(
+        ["Cargo.lock", "flake.lock", "lean-toolchain"]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file()),
+    );
     files.sort();
     let mut hash: u64 = 0xcbf29ce484222325;
     for path in &files {

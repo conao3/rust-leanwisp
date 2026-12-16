@@ -56,6 +56,9 @@ struct Input {
 struct Options {
     #[command(flatten)]
     input: Input,
+    /// Discover configuration and imports for stdin as if editing this filename.
+    #[arg(long, requires = "source")]
+    stdin_filename: Option<PathBuf>,
     /// Write changes back to --file or --paths.
     #[arg(long, overrides_with = "no_write")]
     write: bool,
@@ -92,11 +95,12 @@ struct Report {
 }
 
 fn find_upward(start: &Path, names: &[&str]) -> Option<PathBuf> {
-    let start = std::fs::canonicalize(start).ok()?;
+    // An editor may supply a buffer name in a directory that does not exist yet.
+    let start = std::path::absolute(start).ok()?;
     start
         .ancestors()
         .find(|p| names.iter().any(|n| p.join(n).is_file()))
-        .map(Path::to_owned)
+        .and_then(|p| p.canonicalize().ok())
 }
 
 fn line_width(opts: &Options, start: &Path) -> Result<usize, String> {
@@ -142,39 +146,63 @@ fn format_text(
         return Ok(formatted);
     }
     let formatted = leanwisp::format_document_with(pool, source, width, project.as_deref())?;
-    if let Some(key) = key
-        && let Some(dir) = key.parent()
-        && std::fs::create_dir_all(dir).is_ok()
-    {
-        let temporary = key.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(
-            &temporary,
-            serde_json::to_vec(&formatted).unwrap_or_default(),
-        )
-        .is_ok()
-        {
-            let _ = std::fs::rename(&temporary, &key);
-        }
+    if let Some(key) = key {
+        store_cached(&key, &formatted);
     }
     Ok(formatted)
 }
 
+fn store_cached(key: &Path, formatted: &leanwisp::Formatted) {
+    use std::{
+        fs,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    let Some(dir) = key.parent() else { return };
+    let Ok(data) = serde_json::to_vec(formatted) else {
+        return;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = key.with_extension(format!("tmp-{}-{ticket}", std::process::id()));
+    if let Ok(mut file) = fs::File::create_new(&temporary) {
+        let written = file.write_all(&data).is_ok();
+        drop(file);
+        if !written || fs::rename(&temporary, key).is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+    }
+}
+
 fn lean_path(dir: &Path) -> Option<String> {
     static PATHS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>>,
     > = std::sync::OnceLock::new();
     let paths = PATHS.get_or_init(Default::default);
     if let Some(path) = paths.lock().ok()?.get(dir) {
-        return Some(path.clone());
+        return path.clone();
     }
     let output = std::process::Command::new("lake")
         .args(["env", "printenv", "LEAN_PATH"])
         .current_dir(dir)
         .output()
         .ok()?;
-    let path = String::from_utf8(output.stdout).ok()?;
+    let path = output
+        .status
+        .success()
+        .then(|| {
+            let mut path = String::from_utf8(output.stdout).ok()?;
+            if path.ends_with('\n') {
+                path.pop();
+            }
+            Some(path)
+        })
+        .flatten();
     paths.lock().ok()?.insert(dir.to_owned(), path.clone());
-    Some(path)
+    path
 }
 
 fn cache_version() -> &'static str {
@@ -190,38 +218,96 @@ fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathB
         Some(dir) => lean_path(dir)?,
         None => std::env::var("LEAN_PATH").unwrap_or_default(),
     };
+    let cwd = project.map_or_else(
+        || std::env::current_dir().ok(),
+        |dir| dir.canonicalize().ok(),
+    )?;
+    let search: Vec<_> = std::env::split_paths(&search)
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| cwd.join(path))
+        .collect();
     let mut imports = Vec::new();
-    for module in leanwisp::imported_modules(source)? {
+    let modules = leanwisp::imported_modules(source)?;
+    for module in std::iter::once("Init").chain(modules.iter().map(String::as_str)) {
+        let root = module.split('.').next()?;
         let relative: PathBuf = module
             .split('.')
             .collect::<PathBuf>()
             .with_extension("olean");
-        let mut stamp = None;
-        for dir in search.trim().split(':').filter(|d| !d.is_empty()) {
-            let path = Path::new(dir).join(&relative);
-            if let Ok(meta) = std::fs::metadata(&path) {
-                stamp = Some(leanwisp::cache::Stamp {
-                    path: path.to_string_lossy().into_owned(),
-                    size: meta.len(),
-                    modified: meta
-                        .modified()
-                        .ok()?
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?,
-                });
-                break;
+        // Lean resolves the top-level module prefix first. It doesn't try the
+        // next directory when a child of the first matching prefix is missing.
+        let primary = search
+            .iter()
+            .find(|dir| dir.join(root).is_dir() || dir.join(root).with_extension("olean").exists())
+            .map(|dir| dir.join(&relative));
+        if let Some(primary) = &primary {
+            for extension in ["olean", "olean.private", "olean.server", "ir", "ir.sig"] {
+                let stamp = artifact_stamp(&primary.with_extension(extension)).ok()?;
+                if extension == "olean" && stamp.is_none() {
+                    return None;
+                }
+                imports.push((format!("{module}:{extension}"), stamp));
             }
+        } else {
+            imports.push((module.to_owned(), None));
         }
-        imports.push((module, stamp));
     }
-    let hash = leanwisp::cache::key(
-        cache_version(),
-        &std::env::var("LEANWISP_SYNTAX").unwrap_or_default(),
-        width,
-        source,
-        imports,
-    );
+    let adapter = match std::env::var_os("LEANWISP_SYNTAX") {
+        Some(binary) => {
+            let path = PathBuf::from(binary);
+            // A PATH lookup can differ under Lake. Skip caching instead of
+            // assuming an unresolved executable is the same one.
+            let stamp = path
+                .is_absolute()
+                .then(|| artifact_stamp(&path).ok().flatten())??;
+            format!("{:?}", (stamp.path, stamp.size, stamp.modified))
+        }
+        None => String::new(),
+    };
+    let hash = leanwisp::cache::key(cache_version(), &adapter, width, source, imports);
     Some(root.join(format!("{hash:016x}.json")))
+}
+
+fn artifact_stamp(path: &Path) -> std::io::Result<Option<leanwisp::cache::Stamp>> {
+    let meta = match path.metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let resolved = path.canonicalize()?;
+    let modified = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?;
+    Ok(Some(leanwisp::cache::Stamp {
+        path: resolved
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("non-UTF-8 cache path"))?
+            .to_owned(),
+        size: meta.len(),
+        modified,
+    }))
+}
+
+fn input_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
+    // Strip trailing slashes, which otherwise make symlink_metadata follow a
+    // symlink to a directory on Unix.
+    let path = path
+        .file_name()
+        .zip(path.parent())
+        .map_or_else(|| path.to_owned(), |(name, parent)| parent.join(name));
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if meta.is_symlink() {
+        return Err("refusing a symlink input".into());
+    }
+    Ok(meta)
+}
+
+fn read_regular(path: &Path) -> Result<String, String> {
+    if !input_metadata(path)?.is_file() {
+        return Err("expected a regular file".into());
+    }
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 fn format_file(opts: &Options, path: &Path, pool: &mut leanwisp::Pool) -> Report {
@@ -233,16 +319,13 @@ fn format_file(opts: &Options, path: &Path, pool: &mut leanwisp::Pool) -> Report
         error: None,
     };
     let result = (|| {
-        if path.is_symlink() {
-            return Err("refusing a symlink input".to_owned());
-        }
-        let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let source = read_regular(path)?;
         let formatted = format_text(opts, &source, Some(path), pool)?;
         report.changed = source != formatted.source;
         report.kept = formatted.kept;
         report.source = formatted.source;
         if policy::writes(opts.write, report.changed) {
-            if std::fs::read_to_string(path).map_err(|e| e.to_string())? != source {
+            if read_regular(path)? != source {
                 return Err("file changed during formatting".into());
             }
             std::fs::write(path, &report.source).map_err(|e| e.to_string())?;
@@ -263,33 +346,49 @@ fn lean_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         for entry in entries {
             let path = entry.path();
             let name = entry.file_name();
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             match policy::entry(name.to_string_lossy(), kind.is_symlink(), kind.is_dir()) {
                 Entry::Skip => {}
                 Entry::Descend => walk(&path, out)?,
-                Entry::Format => out.push(path),
+                Entry::Format if kind.is_file() => out.push(path),
+                Entry::Format => {}
             }
         }
         Ok(())
     }
     let mut files = Vec::new();
     for path in paths {
-        if path.is_dir() {
+        let kind = input_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_dir() {
             walk(path, &mut files)?;
-        } else if path.is_file() {
+        } else if kind.is_file() {
             files.push(path.clone());
         } else {
-            return Err(format!("{}: no such file or directory", path.display()));
+            return Err(format!(
+                "{}: expected a regular file or directory",
+                path.display()
+            ));
         }
     }
-    Ok(files)
+    // Keep the first spelling and order, but never format or write the same
+    // path twice when arguments overlap.
+    let mut seen = std::collections::HashSet::new();
+    files
+        .into_iter()
+        .filter_map(|path| match path.canonicalize() {
+            Ok(resolved) => seen.insert(resolved).then_some(Ok(path)),
+            Err(e) => Some(Err(format!("{}: {e}", path.display()))),
+        })
+        .collect()
 }
 
 fn schedule(files: &[PathBuf], jobs: usize) -> Vec<Vec<usize>> {
     let mut groups: std::collections::BTreeMap<Option<Vec<String>>, Vec<(usize, usize)>> =
         Default::default();
     for (i, file) in files.iter().enumerate() {
-        let source = std::fs::read_to_string(file).ok();
+        let source = read_regular(file).ok();
         let size = source.as_ref().map_or(0, String::len) + 1;
         let key = source.and_then(|s| leanwisp::imported_modules(&s));
         groups.entry(key).or_default().push((i, size));
@@ -419,21 +518,37 @@ fn run(cli: Cli) -> Result<i32, String> {
     let report = if let Some(path) = &opts.input.file {
         format_file(&opts, path, &mut leanwisp::Pool::default())
     } else {
-        let value = opts.input.source.clone().unwrap_or_default();
-        let source = match policy::locate(&value) {
+        let location = policy::locate(opts.input.source.as_deref().expect("input required"));
+        if opts.stdin_filename.is_some() && !matches!(&location, Location::Stdin) {
+            return Err("--stdin-filename requires --source file:///dev/stdin".into());
+        }
+        let (source, path) = match location {
             Location::Stdin => {
                 let mut data = String::new();
                 std::io::stdin()
                     .read_to_string(&mut data)
                     .map_err(|e| e.to_string())?;
-                data
+                (data, opts.stdin_filename.clone())
             }
-            Location::File { path } => std::fs::read_to_string(path).map_err(|e| e.to_string())?,
-            Location::Literal { text } => text,
+            Location::File { path } => {
+                let path = PathBuf::from(path);
+                let source = read_regular(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                (source, Some(path))
+            }
+            Location::Literal { text } => (text, None),
         };
-        let formatted = format_text(&opts, &source, None, &mut leanwisp::Pool::default())?;
+        let formatted = format_text(
+            &opts,
+            &source,
+            path.as_deref(),
+            &mut leanwisp::Pool::default(),
+        )
+        .map_err(|e| match &path {
+            Some(path) => format!("{}: {e}", path.display()),
+            None => e,
+        })?;
         Report {
-            path: None,
+            path,
             changed: source != formatted.source,
             source: formatted.source,
             kept: formatted.kept,
@@ -441,7 +556,10 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
     };
     if let Some(error) = report.error {
-        return Err(error);
+        return Err(match report.path {
+            Some(path) => format!("{}: {error}", path.display()),
+            None => error,
+        });
     }
     warn_kept(&report);
     match cli.output {

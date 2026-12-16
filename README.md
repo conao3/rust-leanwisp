@@ -42,8 +42,8 @@ nix run github:conao3/rust-leanwisp -- source format-source --file Example.lean 
 nix run . -- source check-source --file Example.lean
 # Format every .lean file under directories, 4 files at a time.
 nix run . -- source format-source --paths src tests --write --jobs 4
-# An editor filter: source on stdin, formatted source on stdout.
-nix run . -- --output text source format-source --source file:///dev/stdin
+# An editor filter: use the buffer's location to resolve imports and configuration.
+nix run . -- --output text source format-source --source file:///dev/stdin --stdin-filename src/Example.lean
 # Choose the target line width (default 100, supported range 20 to 300).
 nix run . -- source format-source --file Example.lean --line-width 80
 ```
@@ -119,8 +119,13 @@ text.
 
 ## Projects and configuration
 
-Lake projects are discovered upward from `--file` (or the current directory for
-stdin). `--project-dir PATH` selects one explicitly. Build its imported modules
+Lake projects are discovered upward from the input path: `--file`, an input
+selected by `--paths`, or a `file://PATH` passed to `--source`. For stdin and
+literal source, discovery starts in the current directory by default. Pass
+`--stdin-filename PATH` with `--source file:///dev/stdin` to use the buffer's
+directory instead, even if the file or its directory does not exist yet. The
+filename is used only for discovery and diagnostics; it is never read or
+written. `--project-dir PATH` selects the Lake project explicitly. Build its imported modules
 first with `lake build`; Leanwisp runs its syntax adapter in `lake env` so local
 and dependency modules, including Mathlib, use the project's search path. The
 project's Lean version must match 4.35.0.
@@ -133,8 +138,10 @@ line-width = 100
 ```
 
 `--paths` takes files and directories. Directories are searched for `.lean`
-files, skipping names starting with `.` (such as `.lake`) and symlinks. Files are
-formatted in parallel, 1 per CPU unless `--jobs N` is given.
+files, skipping names starting with `.` (such as `.lake`), symlinks and special
+files. Explicit symlink and special-file inputs are rejected. Overlapping paths
+are processed once, under their first spelling. Files are formatted in parallel,
+1 per CPU unless `--jobs N` is given.
 
 ## Speed
 
@@ -153,8 +160,9 @@ formatted in parallel, and parses whose layout isn't needed skip formatting.
 Comment restoration and the idempotence check align tokens instead of
 reparsing. Results are cached in `$XDG_CACHE_HOME/leanwisp` (default
 `~/.cache/leanwisp`), keyed by the source, the line width, the Leanwisp build and
-the `.olean` files of the imported modules, so an unchanged file isn't parsed again. `--no-cache` disables the
-cache; `--debug` prints parse and render times.
+the artifacts for its direct imports, so an unchanged file need not be parsed
+again. Rebuild importers after changing transitive dependencies, or use
+`--no-cache` to force a fresh parse. `--debug` prints parse and render times.
 
 On the 31-file Mathlib sample in [docs/mathlib-evaluation.md](docs/mathlib-evaluation.md)
 (6 CPUs, `check-source --paths`, both measured back to back on the same busy

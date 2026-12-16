@@ -24,40 +24,58 @@ struct Parsed {
     lines: Vec<usize>,
 }
 
-fn comments(trivia: &[String]) -> Vec<String> {
-    let mut result = Vec::new();
-    for text in trivia {
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        while i + 1 < bytes.len() {
-            let start = i;
-            if &bytes[i..i + 2] == b"--" {
+fn block_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1;
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        match &bytes[i..i + 2] {
+            b"/-" => {
+                depth += 1;
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                result.push(text[start..i].trim_end_matches('\r').to_owned());
-            } else if &bytes[i..i + 2] == b"/-" {
-                let mut depth = 1;
-                i += 2;
-                while i + 1 < bytes.len() && depth > 0 {
-                    if &bytes[i..i + 2] == b"/-" {
-                        depth += 1;
-                        i += 2;
-                    } else if &bytes[i..i + 2] == b"-/" {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                result.push(text[start..i].to_owned());
-            } else {
-                i += 1;
             }
+            b"-/" => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
         }
     }
-    result
+    None
+}
+
+fn comment_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i + 1 < bytes.len() {
+            let start = i;
+            match &bytes[i..i + 2] {
+                b"--" => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    return Some(start..text[start..i].trim_end_matches('\r').len() + start);
+                }
+                b"/-" => {
+                    i = block_comment_end(bytes, start).unwrap_or(bytes.len());
+                    return Some(start..i);
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    })
+}
+
+fn comments(trivia: &[String]) -> Vec<String> {
+    trivia
+        .iter()
+        .flat_map(|text| comment_ranges(text).map(|span| text[span].to_owned()))
+        .collect()
 }
 
 struct Adapter {
@@ -105,7 +123,8 @@ impl Adapter {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // Lake and Lean write startup errors to stderr, not the JSON stream.
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("cannot start Lean parser: {e}"))?;
         let stdin = child.stdin.take().ok_or("missing parser stdin")?;
@@ -147,14 +166,24 @@ impl Adapter {
         }
         let mut parsed: Parsed = serde_json::from_value(response)
             .map_err(|e| format!("invalid parser response: {e}"))?;
-        if !valid_ranges(source.len(), &parsed.tokens)
-            || parsed
-                .tokens
-                .iter()
-                .flatten()
-                .any(|&offset| !source.is_char_boundary(offset))
+        for (name, ranges) in [("token", &parsed.tokens), ("command", &parsed.commands)] {
+            if !valid_ranges(source.len(), ranges)
+                || ranges
+                    .iter()
+                    .flatten()
+                    .any(|&offset| !source.is_char_boundary(offset))
+            {
+                return Err(format!(
+                    "unsupported overlapping or invalid syntax {name} ranges"
+                ));
+            }
+        }
+        if parsed
+            .kept
+            .iter()
+            .any(|(_, start, _)| !source.is_char_boundary(*start))
         {
-            return Err("unsupported overlapping or invalid syntax token ranges".into());
+            return Err("invalid parser response: invalid kept command offset".into());
         }
         attach_block_introducers(&mut parsed.document);
         trace(|| format!("parsed {} bytes in {:.2?}", source.len(), started.elapsed()));
@@ -566,21 +595,7 @@ fn skip_trivia(text: &str, mut i: usize) -> usize {
             && !bytes[i..].starts_with(b"/--")
             && !bytes[i..].starts_with(b"/-!")
         {
-            let mut depth = 0;
-            while i < bytes.len() {
-                if bytes[i..].starts_with(b"/-") {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i..].starts_with(b"-/") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            i = block_comment_end(bytes, i).unwrap_or(bytes.len());
         } else {
             return i;
         }
@@ -670,7 +685,7 @@ fn restore_comments_shifted(
     let mut new_end = 0;
     for (old, new) in original.iter().zip(clean) {
         let gap = &source[old_end..old[0]];
-        if !comments(&[gap.to_owned()]).is_empty() {
+        if comment_ranges(gap).next().is_some() {
             let gap = if let Some((body, _)) = gap.rsplit_once('\n') {
                 let line = rendered[..new[0]].rsplit('\n').next().unwrap_or("");
                 let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
@@ -684,8 +699,10 @@ fn restore_comments_shifted(
         new_end = new[1];
     }
     let gap = &source[old_end..];
-    if !comments(&[gap.to_owned()]).is_empty() {
-        edits.push((new_end, rendered.len(), gap.to_owned()));
+    let trailing_comment = comment_ranges(gap).last();
+    if let Some(comment) = &trailing_comment {
+        // Keep whitespace inside the last comment, but not blank lines after it.
+        edits.push((new_end, rendered.len(), gap[..comment.end].to_owned()));
     }
     for offset in offsets.iter_mut() {
         let original_offset = *offset;
@@ -699,7 +716,11 @@ fn restore_comments_shifted(
     for (start, end, gap) in edits.into_iter().rev() {
         result.replace_range(start..end, &gap);
     }
-    result.trim_end_matches([' ', '\n', '\r', '\t']).to_owned() + "\n"
+    if trailing_comment.is_none() {
+        result.truncate(result.trim_end_matches([' ', '\n', '\r', '\t']).len());
+    }
+    result.push('\n');
+    result
 }
 
 pub static DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -748,12 +769,11 @@ fn error_offset(text: &str, message: &str) -> Option<usize> {
     let mut parts = rest.splitn(3, ':');
     let line: usize = parts.next()?.parse().ok()?;
     let column: usize = parts.next()?.parse().ok()?;
-    let start: usize = text
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
+    let mut lines = text.split('\n');
+    let start: usize = (0..line.checked_sub(1)?)
+        .map_while(|_| lines.next().map(|line| line.len() + 1))
         .sum();
-    let line_text = text.get(start..)?.split('\n').next()?;
+    let line_text = lines.next()?;
     Some(
         start
             + line_text
@@ -913,39 +933,69 @@ pub fn format_source_in(
 }
 
 pub fn imported_modules(source: &str) -> Option<Vec<String>> {
-    let mut modules = Vec::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("/-") {
-            let mut text = rest.to_owned();
-            while !text.contains("-/") {
-                text = lines.next()?.to_owned();
+    fn trivia(mut text: &str) -> Option<&str> {
+        loop {
+            text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if text.starts_with("--") {
+                text = text.split_once('\n').map_or("", |(_, rest)| rest);
+            } else if text.starts_with("/-") && !text.starts_with("/--") && !text.starts_with("/-!")
+            {
+                text = &text[block_comment_end(text.as_bytes(), 0)?..];
+            } else {
+                return Some(text);
             }
-            continue;
         }
-        let line = line.split_once("--").map_or(line, |(code, _)| code).trim();
-        if line.is_empty() || line == "module" || line == "prelude" {
-            continue;
-        }
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let Some(position) = words.iter().position(|w| *w == "import") else {
-            break;
-        };
-        if !words[..position]
-            .iter()
-            .all(|w| matches!(*w, "public" | "meta" | "private"))
-        {
-            break;
-        }
-        modules.extend(
-            words[position + 1..]
-                .iter()
-                .filter(|w| **w != "all")
-                .map(|w| w.to_string()),
-        );
     }
-    Some(modules)
+
+    fn ident_rest(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'!' | b'?' | b'.')
+    }
+
+    fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+        let rest = text.strip_prefix(word)?;
+        (!rest.bytes().next().is_some_and(ident_rest)).then_some(rest)
+    }
+
+    // Match the header's token sequence, not physical lines. When an import
+    // uses a name this fast path cannot map to a file (e.g. an escaped
+    // identifier), let Lean parse it and don't use the result cache.
+    let mut rest = trivia(source)?;
+    for word in ["module", "prelude"] {
+        if let Some(tail) = keyword(rest, word) {
+            rest = trivia(tail)?;
+        }
+    }
+    let mut modules = Vec::new();
+    loop {
+        let mut head = rest;
+        for word in ["public", "meta"] {
+            if let Some(tail) = keyword(head, word) {
+                head = trivia(tail)?;
+            }
+        }
+        let Some(tail) = keyword(head, "import") else {
+            return (head.is_empty() || head.as_bytes()[0].is_ascii()).then_some(modules);
+        };
+        head = trivia(tail)?;
+        if let Some(tail) = keyword(head, "all") {
+            head = trivia(tail)?;
+        }
+        let len = head.bytes().take_while(|&c| ident_rest(c)).count();
+        let (name, tail) = head.split_at(len);
+        if !name.split('.').all(|part| {
+            part.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        }) || !(tail.is_empty()
+            || tail.starts_with("--")
+            || tail.starts_with("/-")
+            || tail.as_bytes()[0].is_ascii_whitespace())
+        {
+            return None;
+        }
+        modules.push(name.to_owned());
+        rest = trivia(tail)?;
+    }
 }
 
 #[derive(Default)]

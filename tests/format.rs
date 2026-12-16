@@ -61,6 +61,17 @@ fn comment_and_literal_contents() {
 }
 
 #[test]
+fn preserves_spaces_inside_a_trailing_comment() {
+    for eol in ["", "\n", "\r\n\r\n"] {
+        let source = format!("def x:Nat:=3\n/- outer /- nested -/ -/\n-- trailing \t {eol}");
+        assert_eq!(
+            stable(&source, 80),
+            "def x : Nat := 3\n/- outer /- nested -/ -/\n-- trailing \t \n"
+        );
+    }
+}
+
+#[test]
 fn imported_and_local_notation() {
     stable("import Lean\ndef x : Nat := 3\n", 100);
     let result = stable("infixl:65 \" +++ \" => Nat.add\n#check 1+++2\n", 80);
@@ -229,6 +240,89 @@ fn cli_and_lake_project() {
             .code(),
         Some(252)
     );
+
+    use std::io::Write;
+    use std::process::Stdio;
+    std::fs::write(dir.join("leanwisp.toml"), "line-width = 40\n").unwrap();
+    let buffer = "import /- before /- nested -/ after -/ Support\n#check answer!\ndef values : List Nat := [111111, 222222, 333333, 444444]\n";
+    let virtual_name = dir.join("unsaved/subdir/Editor.lean");
+    let editor = || {
+        let mut child = Command::new(binary)
+            .env("XDG_CACHE_HOME", &cache)
+            .args([
+                "--output",
+                "text",
+                "source",
+                "format-source",
+                "--source",
+                "file:///dev/stdin",
+                "--stdin-filename",
+            ])
+            .arg(&virtual_name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(buffer.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let preview = editor();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let formatted = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        formatted
+            .lines()
+            .filter(|line| !line.starts_with("import"))
+            .all(|line| line.chars().count() <= 40),
+        "{formatted}"
+    );
+    assert!(!virtual_name.exists());
+    let uri_input = dir.join("Actual.lean");
+    std::fs::write(&uri_input, buffer).unwrap();
+    let uri = Command::new(binary)
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["--output", "text", "source", "format-source", "--source"])
+        .arg(format!("file://{}", uri_input.display()))
+        .output()
+        .unwrap();
+    assert!(
+        uri.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uri.stderr)
+    );
+    assert_eq!(uri.stdout, formatted.as_bytes());
+    assert_eq!(std::fs::read_to_string(uri_input).unwrap(), buffer);
+
+    let invalid = Command::new(binary)
+        .args([
+            "source",
+            "format-source",
+            "--source",
+            "#check Nat",
+            "--stdin-filename",
+        ])
+        .arg(&virtual_name)
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--stdin-filename requires"));
+
+    // The import wrapped in nested, inline trivia must still be stamped. A stale
+    // cache hit would incorrectly succeed after removing the Lake dependency.
+    std::fs::remove_file(dir.join(".lake/build/lib/lean/Support.olean")).unwrap();
+    let missing = editor();
+    assert_eq!(missing.status.code(), Some(254), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Support"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -508,6 +602,56 @@ fn cli_formats_paths_with_project_config() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn paths_skip_special_files_reject_symlinks_and_deduplicate() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("leanwisp-traversal-{}", std::process::id()));
+    let sources = dir.join("src");
+    std::fs::create_dir_all(&sources).unwrap();
+    let file = sources.join("A.lean");
+    std::fs::write(&file, "def x:Nat:=3\n").unwrap();
+    let socket = sources.join("socket.lean");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let alias = dir.join("alias");
+    symlink(&sources, &alias).unwrap();
+    let link = sources.join("link.lean");
+    symlink(&file, &link).unwrap();
+
+    let run = |paths: &[&std::path::Path]| {
+        Command::new(env!("CARGO_BIN_EXE_leanwisp"))
+            .args([
+                "source",
+                "format-source",
+                "--no-cache",
+                "--write",
+                "--paths",
+            ])
+            .args(paths)
+            .output()
+            .unwrap()
+    };
+    for invalid in [&alias, &alias.join(""), &link, &socket] {
+        let result = run(&[invalid]);
+        assert_eq!(result.status.code(), Some(254), "{result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "def x:Nat:=3\n");
+
+    let result = run(&[&sources, &file, &sources.join("../src/A.lean")]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let files = report["Files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{report}");
+    assert_eq!(files[0]["Path"], file.to_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&link).unwrap(),
+        "def x : Nat := 3\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn cli_reuses_cached_results() {
     use std::process::Command;
@@ -599,6 +743,14 @@ fn imported_modules_skip_comments_in_the_header() {
         leanwisp::imported_modules("/-\nCopyright\n-/\nmodule\n\npublic import D\n"),
         Some(vec!["D".to_owned()])
     );
+    assert_eq!(
+        leanwisp::imported_modules(
+            "module /- /- import Z -/ -/ prelude public\nmeta import A.B\nimport all C import /- x -/ D\n/-! docs -/\ndef x := 1"
+        ),
+        Some(vec!["A.B".into(), "C".into(), "D".into()])
+    );
+    assert_eq!(leanwisp::imported_modules("import «strange.name»\n"), None);
+    assert_eq!(leanwisp::imported_modules("import /- missing end"), None);
 }
 
 #[test]
