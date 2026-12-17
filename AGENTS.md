@@ -149,6 +149,12 @@ artifacts; it does not belong in the default `make check`.
 
 ## Generation and verification
 
+Leankeel checks `lean/LeanRustGen` and `tests/fixtures` against `leankeel.toml` in
+`make check`. Keep all six rules at `deny` for the proofs. `make audit` pins leanassay
+to `bec28b8c18267608db23af7d22b989170011a2d2` and treats warnings as errors.
+Only `native/Format.lean` uses `native/leankeel.toml`: loading the parser environment
+requires unsafe declarations and `lcProof`. Neither exception applies to proofs.
+
 - The build script (`build.rs`) generates Rust for every `lean!` block. A block
   whose source changed needs the `leanfran` executable of the dev shell
   (`LEANFRAN_CLI`): it writes the Lean source to `lean/LeanRustGen/`, checks the

@@ -213,6 +213,15 @@ supported; Linux is tested, and the Nix flake also declares aarch64-darwin.
 
 ## Development
 
+CI runs `make check`. After Lake builds the proofs with `--wfail`,
+[Leankeel](https://github.com/conao3/rust-leankeel) checks `lean/LeanRustGen` and `tests/fixtures`
+using [leankeel.toml](leankeel.toml). It rejects `sorry`, custom axioms, dependencies on
+nonstandard axioms, unsafe declarations, external declarations and `implemented_by`.
+
+Only the syntax adapter, `native/Format.lean`, uses [its own policy](native/leankeel.toml).
+It allows unsafe declarations and Lean's `lcProof` for loading modules. Other nonstandard
+axioms remain forbidden.
+
 ```sh
 nix develop --command make check  # rustfmt/nixfmt/ruff, clippy, Lean theorems, generated code, all tests
 nix develop --command make audit  # leanassay on the theorems
