@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Leanwisp: a parser-aware Lean 4 source formatter" width="880">
+  <img src="docs/assets/banner.png" alt="leanwisp: a parser-aware Lean 4 source formatter" width="880">
 </p>
 
 <p align="center"><strong>A parser-aware Lean 4 source formatter with a Rust layout engine</strong></p>
@@ -24,9 +24,9 @@
   <a href="docs/mathlib-evaluation.md">Mathlib evaluation</a>
 </p>
 
-# Leanwisp
+# leanwisp
 
-Leanwisp is a Lean 4 source formatter with a Rust layout engine. It normalizes
+leanwisp is a Lean 4 source formatter with a Rust layout engine. It normalizes
 spacing, indentation and line wrapping into 1 canonical layout. It supports Lean
 4.35.0, standard library and Lake dependency imports (Mathlib included), and local
 notation, macro and elab declarations.
@@ -69,7 +69,7 @@ The output depends only on the syntax and the line width, not on how the input
 was broken into lines. The rules follow Lean's
 [standard library style](https://github.com/leanprover/lean4/blob/master/doc/std/style.md)
 and the [Mathlib style guidelines](https://mathlib.org/contribute/style.html).
-Where both allow alternatives, Leanwisp picks one:
+Where both allow alternatives, leanwisp picks one:
 
 - Spacing around tokens, binders, operators and `:`/`:=` is normalized
   (`(3: Nat)+4` becomes `(3 : Nat) + 4`).
@@ -95,9 +95,9 @@ Where both allow alternatives, Leanwisp picks one:
 Every result is parsed again: the syntax tree, comment contents and order must
 match the input, and a second pass must produce the same text.
 
-## Commands Leanwisp can't format
+## Commands leanwisp can't format
 
-Validation is per command. When a command can't be laid out safely, Leanwisp
+Validation is per command. When a command can't be laid out safely, leanwisp
 first keeps its line breaks from the source and only normalizes spacing and
 indentation within lines (`line-breaks`). If that still fails, or if Lean has no
 formatter for the command's syntax, the command keeps its source text
@@ -126,7 +126,7 @@ literal source, discovery starts in the current directory by default. Pass
 directory instead, even if the file or its directory does not exist yet. The
 filename is used only for discovery and diagnostics; it is never read or
 written. `--project-dir PATH` selects the Lake project explicitly. Build its imported modules
-first with `lake build`; Leanwisp runs its syntax adapter in `lake env` so local
+first with `lake build`; leanwisp runs its syntax adapter in `lake env` so local
 and dependency modules, including Mathlib, use the project's search path. The
 project's Lean version must match 4.35.0.
 
@@ -159,7 +159,7 @@ files when the preceding syntax-changing commands are unchanged. Commands are
 formatted in parallel, and parses whose layout isn't needed skip formatting.
 Comment restoration and the idempotence check align tokens instead of
 reparsing. Results are cached in `$XDG_CACHE_HOME/leanwisp` (default
-`~/.cache/leanwisp`), keyed by the source, the line width, the Leanwisp build and
+`~/.cache/leanwisp`), keyed by the source, the line width, the leanwisp build and
 the artifacts for its direct imports, so an unchanged file need not be parsed
 again. Rebuild importers after changing transitive dependencies, or use
 `--no-cache` to force a fresh parse. `--debug` prints parse and render times.
@@ -170,7 +170,7 @@ machine):
 
 | | Uncached | Cached |
 |---|---:|---:|
-| Leanwisp | 6.9 s | 0.09 s |
+| leanwisp | 6.9 s | 0.09 s |
 | [lean-fmt](https://github.com/jcreinhold/lean-fmt) `57c2390` (`format --check`) | 33.3 s | 26.6 s |
 
 ## CLI
@@ -249,4 +249,4 @@ lines, kept commands and source hashes. The check also records formatting time;
 on the sample, formatting takes less time than compiling.
 `tools/check-mathlib.py --help` describes the check inputs.
 
-Apache-2.0. Leanwisp uses the Lean parser/formatter APIs pinned by `flake.lock`.
+Apache-2.0. leanwisp uses the Lean parser/formatter APIs pinned by `flake.lock`.
