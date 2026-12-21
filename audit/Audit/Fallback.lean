@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.leanwisp.h4431e1275bb49e96.model
 
 #assay model.escalate

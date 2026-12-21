@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.leanwisp.h016defdf85b98ea9.model
 
 private theorem jobsPositive (requested : Option Nat) (available : Nat) :

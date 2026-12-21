@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.leanwisp.h5caf3cc5d3186459.model
 
 set_option assay.timeout 120000 in

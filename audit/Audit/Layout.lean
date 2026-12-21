@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import LeanRustGen.Embed.leanwisp.h7937a85ae16def66.model
 
 #assay model.softblockIndent

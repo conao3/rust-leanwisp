@@ -151,7 +151,7 @@ artifacts; it does not belong in the default `make check`.
 
 Leankeel checks `lean/LeanRustGen` and `tests/fixtures` against `leankeel.toml` in
 `make check`. Keep all six rules at `deny` for the proofs. `make audit` pins leanassay
-to `bec28b8c18267608db23af7d22b989170011a2d2` and treats warnings as errors.
+to `da091b2d76c449ecb2894de1e7f9650c5a2edb0f` and treats warnings as errors.
 Only `native/Format.lean` uses `native/leankeel.toml`: loading the parser environment
 requires unsafe declarations and `lcProof`. Neither exception applies to proofs.
 
