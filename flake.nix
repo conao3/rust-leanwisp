@@ -31,7 +31,7 @@
           leanfran = inputs.leanfran.packages.${system}.leanfran;
           syntax = pkgs.stdenv.mkDerivation {
             pname = "leanwisp-syntax";
-            version = "0.3.0";
+            version = "0.3.1";
             src = ./native;
             nativeBuildInputs = [
               pkgs.lean4
@@ -70,7 +70,7 @@
           };
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "leanwisp";
-            version = "0.3.0";
+            version = "0.3.1";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];
