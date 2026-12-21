@@ -33,6 +33,24 @@ notation, macro and elab declarations.
 
 The name pairs `Lean` with `wisp`, a small guiding light (a sibling of [Leansail](https://github.com/conao3/rust-leansail), [Leankeel](https://github.com/conao3/rust-leankeel) and [Leanwake](https://github.com/conao3/rust-leanwake)), keeping source formatting quiet and unobtrusive.
 
+## Installation
+
+Install the Rust CLI from crates.io with Cargo.
+
+```sh
+cargo install leanwisp
+```
+
+The CLI also needs the native Lean adapter. From a matching
+checkout of this repository with Lean and Lake 4.35.0 on your PATH, run
+
+```sh
+lake -d native build
+export LEANWISP_SYNTAX="$PWD/native/.lake/build/bin/leanwisp-syntax"
+```
+
+The Nix package includes the native adapter and Lean toolchain.
+
 ## Usage
 
 ```sh
@@ -250,3 +268,12 @@ on the sample, formatting takes less time than compiling.
 `tools/check-mathlib.py --help` describes the check inputs.
 
 Apache-2.0. leanwisp uses the Lean parser/formatter APIs pinned by `flake.lock`.
+
+## Release
+
+Maintainers can publish a patch release from `master` with the following command.
+Use `minor` or `major` for a larger version bump.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-leanwisp --ref master -f version_bump=patch
+```

@@ -176,3 +176,12 @@ requires unsafe declarations and `lcProof`. Neither exception applies to proofs.
   Lean's own sources: format a copy of `$LEAN_SYSROOT/src/lean` directories with
   both binaries (`format-source --paths <copy> --write --no-cache`) at two widths
   and compare the files, the JSON reports and the standard error.
+
+## Release
+
+Maintainers can publish a patch release from `master` with the following command.
+Use `minor` or `major` for a larger version bump.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-leanwisp --ref master -f version_bump=patch
+```
