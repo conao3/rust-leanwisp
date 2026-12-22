@@ -28,11 +28,19 @@
       perSystem =
         { pkgs, system, ... }:
         let
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           leanfran = inputs.leanfran.packages.${system}.leanfran;
           syntax = pkgs.stdenv.mkDerivation {
             pname = "leanwisp-syntax";
-            version = "0.3.1";
-            src = ./native;
+            inherit version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./native;
+              fileset = pkgs.lib.fileset.unions [
+                ./native/Format.lean
+                ./native/lake-manifest.json
+                ./native/lakefile.toml
+              ];
+            };
             nativeBuildInputs = [
               pkgs.lean4
               pkgs.makeWrapper
@@ -70,8 +78,24 @@
           };
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "leanwisp";
-            version = "0.3.1";
-            src = ./.;
+            inherit version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
+                ./.leanfran
+                ./Cargo.lock
+                ./Cargo.toml
+                ./build.rs
+                ./flake.lock
+                ./lean
+                ./lean-toolchain
+                ./native/Format.lean
+                ./native/lake-manifest.json
+                ./native/lakefile.toml
+                ./src
+                ./tests
+              ]) (pkgs.lib.fileset.maybeMissing ./lean/.lake);
+            };
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];
             nativeCheckInputs = [ pkgs.lean4 ];

@@ -1,5 +1,6 @@
 /result
 /target
+/.ruff_cache
 /native/.lake
 /lean/.lake
 /audit/.lake

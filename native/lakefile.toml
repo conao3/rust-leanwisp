@@ -1,5 +1,5 @@
 name = "leanwisp-syntax"
-version = "0.3.0"
+version = "0.3.1"
 defaultTargets = ["leanwisp-syntax"]
 
 [[lean_exe]]

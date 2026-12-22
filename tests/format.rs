@@ -1268,3 +1268,18 @@ fn cli_table_output_partial_paths_errors_config_bounds_and_broken_pipe() {
     );
     assert!(!paths_err.contains("panicked"), "{paths_err}");
 }
+
+#[test]
+fn package_versions_stay_synchronized() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml: toml::Value =
+        toml::from_str(&std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap()).unwrap();
+    let lakefile_toml: toml::Value = toml::from_str(
+        &std::fs::read_to_string(manifest_dir.join("native/lakefile.toml")).unwrap(),
+    )
+    .unwrap();
+    let cargo_version = cargo_toml["package"]["version"].as_str().unwrap();
+    let lake_version = lakefile_toml["version"].as_str().unwrap();
+    assert_eq!(cargo_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(lake_version, cargo_version);
+}
