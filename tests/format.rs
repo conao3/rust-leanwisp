@@ -1,5 +1,42 @@
 use leanwisp::{format_document, format_source};
 
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir();
+        loop {
+            let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("leanwisp-{prefix}-{}-{ticket}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create {}: {e}", path.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn stable(source: &str, width: usize) -> String {
     let result = format_source(source, width).unwrap();
     assert_eq!(format_source(&result, width).unwrap(), result);
@@ -116,8 +153,7 @@ fn long_module() {
 
 #[test]
 fn compile_formatted_fixtures() {
-    let dir = std::env::temp_dir().join(format!("leanwisp-build-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("build");
     for (name, source) in [
         ("Basics", include_str!("fixtures/Basics.lean")),
         ("Proofs", include_str!("fixtures/PracticeProofs.lean")),
@@ -134,14 +170,12 @@ fn compile_formatted_fixtures() {
             String::from_utf8_lossy(&output.stdout)
         );
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cli_and_lake_project() {
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("leanwisp-project-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("project");
     std::fs::write(
         dir.join("lakefile.toml"),
         "name = \"fixture\"\n[[lean_lib]]\nname = \"Support\"\n",
@@ -154,7 +188,7 @@ fn cli_and_lake_project() {
     .unwrap();
     let build = Command::new("lake")
         .args(["build", "Support"])
-        .current_dir(&dir)
+        .current_dir(dir.path())
         .output()
         .unwrap();
     assert!(
@@ -207,7 +241,7 @@ fn cli_and_lake_project() {
     let relative = Command::new(binary)
         .env("XDG_CACHE_HOME", &cache)
         .args(["source", "check-source", "--file", "Example.lean"])
-        .current_dir(&dir)
+        .current_dir(dir.path())
         .output()
         .unwrap();
     assert!(
@@ -323,7 +357,6 @@ fn cli_and_lake_project() {
     let missing = editor();
     assert_eq!(missing.status.code(), Some(254), "{missing:?}");
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Support"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -558,7 +591,7 @@ fn unsupported_and_disabled_commands_keep_their_source() {
 #[test]
 fn cli_formats_paths_with_project_config() {
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("leanwisp-paths-{}", std::process::id()));
+    let dir = TempDir::new("paths");
     std::fs::create_dir_all(dir.join("src/.hidden")).unwrap();
     std::fs::write(dir.join("leanwisp.toml"), "line-width = 40\n").unwrap();
     let long = "def values : List Nat := [111111, 222222, 333333, 444444]\n";
@@ -599,7 +632,6 @@ fn cli_formats_paths_with_project_config() {
         std::fs::read_to_string(dir.join("src/.hidden/C.lean")).unwrap(),
         "def   c:Nat:=3\n"
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -607,7 +639,7 @@ fn cli_formats_paths_with_project_config() {
 fn paths_skip_special_files_reject_symlinks_and_deduplicate() {
     use std::os::unix::{fs::symlink, net::UnixListener};
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("leanwisp-traversal-{}", std::process::id()));
+    let dir = TempDir::new("traversal");
     let sources = dir.join("src");
     std::fs::create_dir_all(&sources).unwrap();
     let file = sources.join("A.lean");
@@ -649,14 +681,12 @@ fn paths_skip_special_files_reject_symlinks_and_deduplicate() {
         std::fs::read_to_string(&link).unwrap(),
         "def x : Nat := 3\n"
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn cli_reuses_cached_results() {
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("leanwisp-cache-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("cache");
     let file = dir.join("Cached.lean");
     std::fs::write(&file, "def cached:Nat:=1\n").unwrap();
     let binary = env!("CARGO_BIN_EXE_leanwisp");
@@ -687,14 +717,12 @@ fn cli_reuses_cached_results() {
     assert_eq!(run(&["--no-cache"]), first);
     std::fs::write(&file, "def cached:Nat:=2\n").unwrap();
     assert_eq!(run(&[]), "def cached : Nat := 2\n");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn paths_reuse_one_process_for_shared_imports() {
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("leanwisp-shared-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("shared");
     for i in 0..4 {
         std::fs::write(
             dir.join(format!("S{i}.lean")),
@@ -714,7 +742,7 @@ fn paths_reuse_one_process_for_shared_imports() {
             "--write",
             "--paths",
         ])
-        .arg(&dir)
+        .arg(dir.path())
         .output()
         .unwrap();
     assert!(
@@ -728,7 +756,6 @@ fn paths_reuse_one_process_for_shared_imports() {
             format!("import Lean\ndef s{i} : Nat := {i}\n")
         );
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -792,8 +819,7 @@ fn structure_update_fields_align_after_with() {
 #[test]
 fn paths_format_files_with_different_imports_in_one_process() {
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("leanwisp-imports-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("imports");
     let sources = [
         (
             "A.lean",
@@ -825,7 +851,7 @@ fn paths_format_files_with_different_imports_in_one_process() {
             "--write",
             "--paths",
         ])
-        .arg(&dir)
+        .arg(dir.path())
         .output()
         .unwrap();
     assert!(
@@ -840,5 +866,4 @@ fn paths_format_files_with_different_imports_in_one_process() {
             "{name}"
         );
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }

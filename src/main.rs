@@ -1033,10 +1033,42 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let base = std::env::temp_dir();
+            loop {
+                let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("leanwisp-{prefix}-{}-{ticket}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create {}: {e}", path.display()),
+                }
+            }
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn schedule_splits_shared_imports_across_jobs() {
-        let dir = std::env::temp_dir().join(format!("leanwisp-schedule-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("schedule");
         let mut files = Vec::new();
         for (i, import) in ["A", "A", "A", "A", "B"].iter().enumerate() {
             let file = dir.join(format!("F{i}.lean"));
@@ -1057,7 +1089,6 @@ mod tests {
             [vec![0, 2], vec![1, 3], vec![4]]
         );
         assert_eq!(sorted(super::schedule(&files, 8)).len(), 5);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
