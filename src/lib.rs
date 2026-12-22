@@ -108,12 +108,15 @@ impl Adapter {
         {
             use std::os::unix::process::CommandExt;
             // Ensure a killed editor/filter does not leave a parser process behind.
+            // Note: PR_SET_PDEATHSIG fires when the spawning thread exits, so
+            // each worker thread owns and drops its own Pool before returning.
+            let parent_pid = unsafe { libc::getpid() };
             unsafe {
-                command.pre_exec(|| {
+                command.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    if libc::getppid() == 1 {
+                    if libc::getppid() != parent_pid {
                         libc::raise(libc::SIGKILL);
                     }
                     Ok(())

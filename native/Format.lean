@@ -158,19 +158,30 @@ partial def blocks : Syntax → Array Json
     else children
   | _ => #[]
 
+def parserCommandKinds : List SyntaxNodeKind :=
+  [`Lean.Parser.Command.syntax, `Lean.Parser.Command.syntaxAbbrev, `Lean.Parser.Command.syntaxCat,
+    `Lean.Parser.Command.macro, `Lean.Parser.Command.macro_rules, `Lean.Parser.Command.elab,
+    `Lean.Parser.Command.elab_rules, `Lean.Parser.Command.notation, `Lean.Parser.Command.mixfix,
+    `Lean.Parser.Command.binderPredicate, `Lean.Parser.Command.namespace,
+    `Lean.Parser.Command.section, `Lean.Parser.Command.end, `Lean.Parser.Command.open,
+    `Lean.Parser.Command.set_option]
+
 partial def changesParser : Syntax → Bool
-  | .node _ `Lean.Parser.Command.declaration _ => false
-  | .node _ `Lean.Parser.Command.in _ => false
-  | .node _ `Lean.Parser.Command.mutual _ => false
-  | .atom _ value => ["syntax", "macro", "macro_rules", "elab", "elab_rules", "notation", "infix",
-      "infixl", "infixr", "prefix", "postfix", "declare_syntax_cat", "namespace", "section", "end", "open",
-      "set_option"].contains value
-  | .node _ _ args => args.any changesParser
+  | .node _ kind args =>
+    if kind == `Lean.Parser.Command.in || kind == `Lean.Parser.Command.withWeakNamespace then
+      args.back?.any changesParser
+    else if kind == choiceKind then
+      args[0]?.any changesParser
+    else
+      parserCommandKinds.contains kind
   | _ => false
 
 -- Inheriting documentation is irrelevant to parsing, and its referenced local
 -- declaration has intentionally not been elaborated. Keep the source untouched.
-def parserCommand (cmd : Syntax) : Syntax := Id.run do
+partial def parserCommand (cmd : Syntax) : Syntax := Id.run do
+  if cmd.isOfKind `Lean.Parser.Command.in || cmd.isOfKind `Lean.Parser.Command.withWeakNamespace then
+    if cmd.getNumArgs > 0 then
+      return cmd.modifyArg (cmd.getNumArgs - 1) parserCommand
   if cmd.isOfKind `Lean.Parser.Command.mixfix || cmd.isOfKind `Lean.Parser.Command.notation then
     let attrs := cmd[1][0][1].getArgs
     if attrs.size == 1 && (attrs[0]!.find? fun stx =>
@@ -735,12 +746,13 @@ unsafe def main : IO Unit := do
   let session ← IO.mkRef 0
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
+  let stderr ← IO.getStderr
   repeat
     let line ← stdin.getLine
     if line.isEmpty then break
     let response ← try
         let req ← IO.ofExcept (Json.parse line >>= fromJson?)
-        formatRequest loaded cache memo runs session req
+        IO.withStdout stderr (formatRequest loaded cache memo runs session req)
       catch ex => pure (Json.mkObj [("Error", toJson ex.toString)])
     stdout.putStrLn response.compress
     stdout.flush
