@@ -1120,4 +1120,57 @@ mod tests {
             leanwisp::cache::key(pkg_version, "", 100, "def a := 1\n", vec![]),
         );
     }
+
+    #[test]
+    fn sha256_and_schedule_groups_respect_projects_headers_and_long_prefixes() {
+        assert_eq!(
+            super::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let dir = TempDir::new("multi-schedule");
+        let p1 = dir.join("p1");
+        let p2 = dir.join("p2");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(p1.join("lakefile.toml"), "name = \"p1\"\n").unwrap();
+        std::fs::write(p2.join("lakefile.toml"), "name = \"p2\"\n").unwrap();
+
+        let f0 = p1.join("A1.lean");
+        let f1 = p1.join("A2.lean");
+        let f2 = p2.join("B1.lean");
+        let f3 = p1.join("Mod.lean");
+        let f4 = p1.join("LongHeader.lean");
+        std::fs::write(&f0, "import A\ndef x := 1\n").unwrap();
+        std::fs::write(&f1, "import A\ndef y := 2\n").unwrap();
+        std::fs::write(&f2, "import A\ndef z := 3\n").unwrap();
+        std::fs::write(&f3, "module\nimport A\ndef m := 4\n").unwrap();
+        let long_comment = "-- ".to_owned() + &"x".repeat(9000) + "\nimport A\ndef l := 5\n";
+        std::fs::write(&f4, long_comment).unwrap();
+
+        let mut groups = super::schedule(&[f0, f1, f2, f3, f4], 1);
+        groups.iter_mut().for_each(|g| g.sort());
+        groups.sort();
+        // f0, f1, and f4 share (p1, non-module import A); f2 is in p2; f3 has `module`.
+        assert_eq!(groups, vec![vec![0, 1, 4], vec![2], vec![3]]);
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("Target.lean");
+            let victim = dir.join("Victim.lean");
+            std::fs::write(&target, "def a:=1\n").unwrap();
+            std::fs::write(&victim, "untouched\n").unwrap();
+            let (src, meta) = super::read_regular_with_metadata(&target).unwrap();
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink(&victim, &target).unwrap();
+            let err =
+                super::atomic_write_regular(&target, &src, &meta, "def a := 1\n").unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+        }
+    }
 }

@@ -31,6 +31,12 @@ impl std::ops::Deref for TempDir {
     }
 }
 
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -866,4 +872,399 @@ fn paths_format_files_with_different_imports_in_one_process() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn cache_validates_entries_permissions_xdg_fallback_and_stale_cleanup() {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_leanwisp");
+    let dir = TempDir::new("cache-sec");
+    let home = dir.join("home");
+    let xdg = dir.join("xdg");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let file = dir.join("Main.lean");
+    std::fs::write(&file, "def a:Nat:=1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = Command::new(bin)
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &xdg)
+        .args(["source", "format-source", "--write", "--paths"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "def a : Nat := 1\n"
+    );
+
+    let cache_root = xdg.join("leanwisp");
+    let version_dir = std::fs::read_dir(&cache_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entry_path = std::fs::read_dir(&version_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&cache_root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&version_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&entry_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let stale = cache_root.join("0.0.0+stale");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("old.json"), "{}").unwrap();
+    let tampered = std::fs::read_to_string(&entry_path)
+        .unwrap()
+        .replace("def a : Nat := 1\\n", "def tampered : Nat := 999\\n");
+    std::fs::write(&entry_path, tampered).unwrap();
+    std::fs::write(&file, "def a:Nat:=1\n").unwrap();
+
+    let out2 = Command::new(bin)
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &xdg)
+        .args(["source", "format-source", "--write", "--paths"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "def a : Nat := 1\n"
+    );
+    assert!(!stale.exists());
+
+    for bad_xdg in ["", "rel-cache"] {
+        let out3 = Command::new(bin)
+            .current_dir(&dir)
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", bad_xdg)
+            .args(["source", "format-source", "--source", "def b:Nat:=2\n"])
+            .output()
+            .unwrap();
+        assert!(out3.status.success());
+    }
+    assert!(!dir.join("leanwisp").exists());
+    assert!(!dir.join("rel-cache").exists());
+    assert!(home.join(".cache/leanwisp").is_dir());
+}
+
+#[test]
+fn adapter_skips_eval_elaboration_guards_stdout_and_handles_scoped_notation() {
+    let eval_src = "#eval open Nat in IO.println \"SIDE_EFFECT_MARKER\"\ndef x:Nat:=1\n";
+    let eval_out = stable(eval_src, 80);
+    assert_eq!(
+        eval_out,
+        "#eval open Nat in IO.println \"SIDE_EFFECT_MARKER\"\ndef x : Nat := 1\n"
+    );
+
+    let scoped = "set_option quotPrecheck false in\ninfixl:65 \" +++ \" => Nat.add\n#check 1+++2\n";
+    let scoped_out = stable(scoped, 80);
+    assert!(scoped_out.contains("+++"), "{scoped_out}");
+}
+
+#[test]
+fn disabled_blocks_id_run_do_large_fill_and_string_comment_markers() {
+    let disabled = concat!(
+        "def before:Nat:=1\n",
+        "-- leanwisp: off\n",
+        "example : True ∧ True := by trivial;\n",
+        "                            trivial\n",
+        "-- leanwisp: on\n",
+        "def after:Nat:=2\n",
+    );
+    let doc = format_document(disabled, 80, None).unwrap();
+    assert_eq!(doc.kept.len(), 1);
+    assert!(
+        doc.source
+            .contains("by trivial;\n                            trivial"),
+        "{}",
+        doc.source
+    );
+    assert!(doc.source.starts_with("def before : Nat := 1\n"));
+    assert!(doc.source.ends_with("def after : Nat := 2\n"));
+
+    let id_run =
+        "def g (n : Nat) : Nat := Id.run do\n  let mut acc := 0\n  acc := acc + n\n  return acc\n";
+    for width in 31..=36 {
+        let formatted = stable(id_run, width);
+        assert!(
+            formatted.contains("Id.run do"),
+            "width {width}:\n{formatted}"
+        );
+    }
+
+    let tricky = concat!(
+        "def s1 : String := \"a\\n-- leanwisp: off\\nb\"\n",
+        "def s2 : String := \"/- unclosed -- comment\"\n",
+        "/- block\n-- leanwisp: off\n-/\n",
+        "def formatted_after:Nat:=1+2\n",
+    );
+    let tricky_out = stable(tricky, 80);
+    assert!(
+        tricky_out.ends_with("def formatted_after : Nat := 1 + 2\n"),
+        "{tricky_out}"
+    );
+
+    let elems = (0..2000)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let arr = format!("def xs : Array Nat := #[{elems}]\n");
+    let arr_out = format_source(&arr, 80).unwrap();
+    assert!(arr_out.contains("1999"));
+}
+
+#[test]
+fn large_module_formats_on_two_mib_worker_stack() {
+    let mut src = String::from("prelude\n");
+    for i in 0..5000 {
+        src.push_str(&format!("axiom a{i} : Type\n"));
+    }
+    let formatted = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || format_source(&src, 80).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(formatted.contains("axiom a4999 : Type\n"));
+}
+
+#[test]
+fn crlf_empty_comment_only_no_newline_and_bom_inputs() {
+    let crlf = "-- header\r\n/- multi\r\nline -/\r\n/- -/\r\n/--/ -/\r\ndef «α»:Nat:=1 -- end\r\n";
+    let out = stable(crlf, 80);
+    assert_eq!(
+        out,
+        "-- header\n/- multi\nline -/\n/- -/\n/-- / -/\ndef «α» : Nat := 1 -- end\n"
+    );
+    assert!(format_source("/--/\ndef x : Nat := 1\n", 80).is_err());
+    assert_eq!(stable("", 80), "\n");
+    assert_eq!(stable("-- only comment", 80), "-- only comment\n");
+    assert_eq!(stable("def a:Nat:=1", 80), "def a : Nat := 1\n");
+
+    let dir = TempDir::new("bom");
+    let bom_file = dir.join("Bom.lean");
+    let bom_src = "\u{feff}def a:Nat:=1\n";
+    std::fs::write(&bom_file, bom_src).unwrap();
+    let res = std::process::Command::new(env!("CARGO_BIN_EXE_leanwisp"))
+        .args([
+            "source",
+            "format-source",
+            "--no-cache",
+            "--write",
+            "--paths",
+        ])
+        .arg(&bom_file)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(254));
+    assert_eq!(std::fs::read_to_string(&bom_file).unwrap(), bom_src);
+}
+
+#[test]
+fn cli_table_output_partial_paths_errors_config_bounds_and_broken_pipe() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let bin = env!("CARGO_BIN_EXE_leanwisp");
+
+    let single = Command::new(bin)
+        .args([
+            "--output",
+            "table",
+            "source",
+            "format-source",
+            "--no-cache",
+            "--source",
+            "def a:Nat:=1\n",
+        ])
+        .output()
+        .unwrap();
+    assert!(single.status.success());
+    let single_txt = String::from_utf8(single.stdout).unwrap();
+    assert_eq!(single_txt, "Changed\tKept\ntrue\t0\n");
+
+    let mix_dir = TempDir::new("mixed");
+    let ok_file = mix_dir.join("Ok.lean");
+    let bad_file = mix_dir.join("Bad.lean");
+    std::fs::write(&ok_file, "def a:Nat:=1\n").unwrap();
+    std::fs::write(&bad_file, "def broken :=\n").unwrap();
+
+    let table_multi = Command::new(bin)
+        .args([
+            "--output",
+            "table",
+            "source",
+            "format-source",
+            "--no-cache",
+            "--paths",
+        ])
+        .arg(&ok_file)
+        .output()
+        .unwrap();
+    assert!(table_multi.status.success());
+    let multi_txt = String::from_utf8(table_multi.stdout).unwrap();
+    assert_eq!(multi_txt.lines().next(), Some("Status\tKept\tPath"));
+
+    let partial = Command::new(bin)
+        .args([
+            "--output",
+            "json",
+            "source",
+            "format-source",
+            "--no-cache",
+            "--write",
+            "--paths",
+        ])
+        .arg(mix_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(partial.status.code(), Some(254));
+    assert_eq!(
+        std::fs::read_to_string(&ok_file).unwrap(),
+        "def a : Nat := 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&bad_file).unwrap(),
+        "def broken :=\n"
+    );
+    assert!(String::from_utf8_lossy(&partial.stdout).contains("\"Error\""));
+
+    let empty_dir = TempDir::new("empty");
+    let empty_bad_width = Command::new(bin)
+        .args(["source", "format-source", "--line-width", "5", "--paths"])
+        .arg(empty_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(empty_bad_width.status.code(), Some(254));
+
+    for (w, ok) in [("19", false), ("20", true), ("300", true), ("301", false)] {
+        let r = Command::new(bin)
+            .args([
+                "source",
+                "format-source",
+                "--no-cache",
+                "--line-width",
+                w,
+                "--source",
+                "def a:=1\n",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(r.status.success(), ok, "width {w}");
+    }
+
+    let cfg_dir = TempDir::new("cfg");
+    let cfg_lean = cfg_dir.join("A.lean");
+    std::fs::write(&cfg_lean, "def a:=1\n").unwrap();
+    std::fs::write(cfg_dir.join("leanwisp.toml"), "unknown = 1\n").unwrap();
+    let unk = Command::new(bin)
+        .current_dir(&cfg_dir)
+        .args(["source", "format-source", "--no-cache", "--paths"])
+        .arg(&cfg_lean)
+        .output()
+        .unwrap();
+    assert_eq!(unk.status.code(), Some(254));
+
+    std::fs::write(cfg_dir.join("leanwisp.toml"), "line-width = 19\n").unwrap();
+    let bad_cfg_w = Command::new(bin)
+        .current_dir(&cfg_dir)
+        .args(["source", "format-source", "--no-cache", "--paths"])
+        .arg(&cfg_lean)
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg_w.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&bad_cfg_w.stderr).contains("leanwisp.toml"));
+
+    let mut child = Command::new(bin)
+        .args([
+            "--output",
+            "text",
+            "source",
+            "format-source",
+            "--no-cache",
+            "--source",
+            "def a:Nat:=1\n",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut err_buf = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err_buf)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "status={status:?}, stderr={err_buf}");
+    assert!(!err_buf.contains("panicked"), "{err_buf}");
+
+    let mut paths_pipe = Command::new(bin)
+        .args([
+            "--output",
+            "text",
+            "source",
+            "format-source",
+            "--no-cache",
+            "--paths",
+        ])
+        .arg(&ok_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(paths_pipe.stdout.take());
+    let mut paths_err = String::new();
+    paths_pipe
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut paths_err)
+        .unwrap();
+    let paths_status = paths_pipe.wait().unwrap();
+    assert!(
+        paths_status.success(),
+        "status={paths_status:?}, stderr={paths_err}"
+    );
+    assert!(!paths_err.contains("panicked"), "{paths_err}");
 }

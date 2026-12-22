@@ -1630,4 +1630,165 @@ mod tests {
             }
         }
     }
+
+    fn mock_adapter(script: &str) -> Adapter {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        Adapter {
+            session: 0,
+            synchronized: true,
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    #[test]
+    fn pool_discards_desynchronized_adapters_bounds_lru_and_explains_missing_fallback() {
+        let missing = std::path::Path::new("/nonexistent/leanwisp/native/Format.lean");
+        for configured in [None, Some(std::ffi::OsString::new())] {
+            let err = resolve_adapter_command(configured, missing).unwrap_err();
+            assert!(err.contains("LEANWISP_SYNTAX"), "{err}");
+            assert!(err.contains("lake -d native build"), "{err}");
+            assert!(err.contains("Nix"), "{err}");
+        }
+
+        let mut pool = Pool::default();
+        let mut malformed = mock_adapter("read _; printf 'not-json\\n'; sleep 10");
+        assert!(
+            malformed
+                .parse("def a := 1\n", &Keep::default(), true)
+                .is_err()
+        );
+        assert!(!malformed.synchronized);
+        pool.put(None, malformed);
+        assert!(pool.adapters.is_empty());
+
+        for idx in 0..=POOL_CAPACITY {
+            let path = std::path::PathBuf::from(format!("/tmp/proj-{idx}"));
+            pool.put(Some(&path), mock_adapter("sleep 10"));
+        }
+        assert_eq!(pool.adapters.len(), POOL_CAPACITY);
+        assert_eq!(
+            pool.adapters[0].0.as_deref(),
+            Some(std::path::Path::new("/tmp/proj-1"))
+        );
+
+        let src = "example : True := by trivial;\ntrivial\ndef b := 1\n";
+        let parsed = Parsed {
+            trees: vec![],
+            document: Value::Null,
+            trivia: vec![],
+            tokens: vec![
+                [0, 7],
+                [8, 9],
+                [10, 14],
+                [15, 17],
+                [18, 20],
+                [21, 28],
+                [28, 29],
+                [30, 37],
+                [38, 41],
+                [42, 43],
+                [44, 46],
+                [47, 48],
+            ],
+            blocks: vec![[18, 37]],
+            commands: vec![[0, 37], [38, 48]],
+            kept: vec![],
+            lines: vec![],
+        };
+        let rendered = "example : True := by trivial;\n  trivial\ndef b := 1\n".to_owned();
+        let mut marks = vec![0, 40];
+        let laid_out = layout_blocks(src, &parsed, rendered, &mut marks);
+        assert_eq!(
+            laid_out,
+            "example : True := by\n  trivial;\n  trivial\ndef b := 1\n"
+        );
+        assert_eq!(&laid_out[marks[1]..], "def b := 1\n");
+    }
+
+    #[test]
+    fn escalation_to_source_reports_latest_failure_reason() {
+        // Attempt 1 (original + clean reparse): syntax tree mismatch -> escalates to line-breaks.
+        // Attempt 2 (original + checked reparse): parse failure -> escalates to source.
+        // Attempt 3: command 0 is kept verbatim -> Kept.reason must be the attempt-2 reason.
+        let script = concat!(
+            "read _\n",
+            "printf '%s\\n' '{\"Trees\":[\"h\",\"t1\"],\"Document\":[\"append\",[\"command\",0],[\"text\",\"y\"]],\"Trivia\":[],\"Tokens\":[[0,1]],\"Blocks\":[],\"Commands\":[[0,1]],\"Kept\":[],\"Lines\":[]}'\n",
+            "read _\n",
+            "printf '%s\\n' '{\"Trees\":[\"h\",\"t2\"],\"Document\":[\"nil\"],\"Trivia\":[],\"Tokens\":[[0,1]],\"Blocks\":[],\"Commands\":[[0,1]],\"Kept\":[],\"Lines\":[]}'\n",
+            "read _\n",
+            "printf '%s\\n' '{\"Trees\":[\"h\",\"t1\"],\"Document\":[\"append\",[\"command\",0],[\"text\",\"x\"]],\"Trivia\":[],\"Tokens\":[[0,1]],\"Blocks\":[],\"Commands\":[[0,1]],\"Kept\":[],\"Lines\":[0]}'\n",
+            "read _\n",
+            "printf '%s\\n' '{\"Error\":\"input.lean:1:1: error: simulated failure\"}'\n",
+            "read _\n",
+            "printf '%s\\n' '{\"Trees\":[\"h\",\"t1\"],\"Document\":[\"append\",[\"command\",0],[\"text\",\"x\"]],\"Trivia\":[],\"Tokens\":[[0,1]],\"Blocks\":[],\"Commands\":[[0,1]],\"Kept\":[[0,0,\"requested\"]],\"Lines\":[0]}'\n",
+            "read _\n",
+            "printf '%s\\n' '{\"Trees\":[\"h\",\"t1\"],\"Document\":[\"append\",[\"command\",0],[\"text\",\"x\"]],\"Trivia\":[],\"Tokens\":[[0,1]],\"Blocks\":[],\"Commands\":[[0,1]],\"Kept\":[[0,0,\"requested\"]],\"Lines\":[0]}'\n",
+        );
+        let mut adapter = mock_adapter(script);
+        let result = format_with(&mut adapter, "x\n", 80).unwrap();
+        assert_eq!(result.kept.len(), 1);
+        assert!(result.kept[0].verbatim);
+        assert_eq!(result.kept[0].reason, "formatted text does not parse");
+    }
+
+    #[test]
+    fn error_offset_and_header_parser_cover_boundary_inputs() {
+        let text = "def a := \"input.lean:bad:0\"\ndef «α» := 1\n";
+        let msg = "note mentioning input.lean:bad:0 and input.lean:99:1: then input.lean:2:5: error: unexpected";
+        let offset = error_offset(text, msg).unwrap();
+        assert_eq!(&text[offset..], "α» := 1\n");
+        assert_eq!(error_offset("abc\n", "input.lean:1:99: error"), Some(3));
+        assert_eq!(error_offset("abc\n", "no location"), None);
+
+        let header = parse_header(
+            "module\n/- outer /- inner -/ -/\nprelude\npublic meta import all Foo.Bar\nimport Baz_1.Q'\ndef «α» : Nat := 1\n",
+        )
+        .unwrap();
+        assert!(header.is_module);
+        assert!(header.prelude);
+        assert_eq!(
+            header.imports,
+            vec![
+                ImportSpec {
+                    module: "Foo.Bar".into(),
+                    is_public: true,
+                    is_meta: true,
+                    import_all: true,
+                },
+                ImportSpec {
+                    module: "Baz_1.Q'".into(),
+                    is_public: false,
+                    is_meta: false,
+                    import_all: false,
+                },
+            ]
+        );
+        assert_eq!(
+            imported_modules("/--/ -/\ndef «β» : Nat := 1\n"),
+            Some(vec![])
+        );
+        assert_eq!(parse_header("import «Escaped.Mod»\ndef x := 1\n"), None);
+        assert_eq!(
+            parse_header_prefix("import Foo.Ba", true),
+            PrefixHeader::Incomplete
+        );
+        assert_eq!(
+            parse_header_prefix("/- unclosed /- comment", true),
+            PrefixHeader::Incomplete
+        );
+        assert_eq!(
+            parse_header_prefix("public meta imp", true),
+            PrefixHeader::Incomplete
+        );
+    }
 }
