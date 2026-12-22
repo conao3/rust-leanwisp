@@ -24,13 +24,30 @@ partial def fingerprint : Syntax → Json
   | .ident _ raw value _ => Json.arr #[toJson "ident", toJson raw.toString, toJson value.toString]
   | .node _ kind args => Json.arr #[toJson kind.toString, Json.arr (args.map fingerprint)]
 
+def appendJson (a b : Json) : Json := Json.arr #[toJson "append", a, b]
+
+partial def balancedAppend (parts : Array Json) (lo hi : Nat) : Json :=
+  if hi - lo <= 1 then parts[lo]!
+  else
+    let mid := lo + (hi - lo) / 2
+    appendJson (balancedAppend parts lo mid) (balancedAppend parts mid hi)
+
 partial def document : Std.Format → Json
   | .nil => Json.arr #[toJson "nil"]
   | .line => Json.arr #[toJson "line"]
   | .align force => Json.arr #[toJson "align", toJson force]
   | .text value => Json.arr #[toJson "text", toJson value]
   | .nest indent child => Json.arr #[toJson "nest", toJson indent, document child]
-  | .append a b => Json.arr #[toJson "append", document a, document b]
+  | .append a b => Id.run do
+    let mut stack : Array Std.Format := #[b, a]
+    let mut parts : Array Json := #[]
+    while !stack.isEmpty do
+      let cur := stack.back!
+      stack := stack.pop
+      match cur with
+      | .append l r => stack := (stack.push r).push l
+      | other => parts := parts.push (document other)
+    return if parts.isEmpty then Json.arr #[toJson "nil"] else balancedAppend parts 0 parts.size
   | .group child behavior => Json.arr #[toJson "group", document child,
       toJson (behavior == .fill)]
   | .tag tag child => if tag == attrLineTag then Json.arr #[toJson "attrline"]
@@ -567,14 +584,6 @@ def commandDocuments (memo : IO.Ref Memo) (ctx : Parser.InputContext) (verbatim 
         docs := docs.push (document (.text original.pretty))
         kept := kept.push (keepIt message)
   return (docs, kept)
-
-def appendJson (a b : Json) : Json := Json.arr #[toJson "append", a, b]
-
-partial def balancedAppend (parts : Array Json) (lo hi : Nat) : Json :=
-  if hi - lo <= 1 then parts[lo]!
-  else
-    let mid := lo + (hi - lo) / 2
-    appendJson (balancedAppend parts lo mid) (balancedAppend parts mid hi)
 
 def joinDocuments (source : String) (commands : Array Syntax) (docs : Array Json) : Json := Id.run do
   let mut parts : Array Json := #[]
