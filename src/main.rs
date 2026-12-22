@@ -103,7 +103,31 @@ fn find_upward(start: &Path, names: &[&str]) -> Option<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
 }
 
+fn validate_width(width: usize) -> Result<usize, String> {
+    if !policy::valid_width(width) {
+        return Err(format!(
+            "line width must be between {} and {}",
+            policy::min_width(),
+            policy::max_width()
+        ));
+    }
+    Ok(width)
+}
+
+fn resolve_project(explicit: Option<&Path>, path: Option<&Path>) -> Option<PathBuf> {
+    let start = path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    explicit
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()))
+        .or_else(|| find_upward(start, &["lakefile.toml", "lakefile.lean"]))
+}
+
 fn line_width(opts: &Options, start: &Path) -> Result<usize, String> {
+    if let Some(flag) = opts.line_width {
+        validate_width(flag)?;
+    }
     let located = match opts.line_width {
         Some(_) => None,
         None => find_upward(start, &["leanwisp.toml"]),
@@ -115,6 +139,9 @@ fn line_width(opts: &Options, start: &Path) -> Result<usize, String> {
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let config: Config =
                 toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some(width) = config.line_width {
+                validate_width(width).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             config.line_width
         }
         None => None,
@@ -229,10 +256,7 @@ fn format_text(
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let project = opts
-        .project_dir
-        .clone()
-        .or_else(|| find_upward(start, &["lakefile.toml", "lakefile.lean"]));
+    let project = resolve_project(opts.project_dir.as_deref(), path);
     let width = line_width(opts, start)?;
     let key = (!opts.no_cache)
         .then(|| cache_key(source, width, project.as_deref()))
@@ -384,8 +408,12 @@ fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathB
         .map(|path| cwd.join(path))
         .collect();
     let mut imports = Vec::new();
-    let modules = leanwisp::imported_modules(source)?;
-    for module in std::iter::once("Init").chain(modules.iter().map(String::as_str)) {
+    let header = leanwisp::parse_header(source)?;
+    let implicit_init = (!header.prelude).then_some("Init");
+    for module in implicit_init
+        .into_iter()
+        .chain(header.imports.iter().map(|i| i.module.as_str()))
+    {
         let root = module.split('.').next()?;
         let relative: PathBuf = module
             .split('.')
@@ -633,14 +661,26 @@ fn lean_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
+#[cfg(test)]
 fn schedule(files: &[PathBuf], jobs: usize) -> Vec<Vec<usize>> {
-    let mut groups: std::collections::BTreeMap<Option<Vec<String>>, Vec<(usize, usize)>> =
+    schedule_with_project(None, files, jobs)
+}
+
+type ScheduleKey = (Option<PathBuf>, Option<leanwisp::HeaderInfo>);
+
+fn schedule_with_project(
+    explicit_project: Option<&Path>,
+    files: &[PathBuf],
+    jobs: usize,
+) -> Vec<Vec<usize>> {
+    let mut groups: std::collections::BTreeMap<ScheduleKey, Vec<(usize, usize)>> =
         Default::default();
     for (i, file) in files.iter().enumerate() {
         let source = read_regular(file).ok();
         let size = source.as_ref().map_or(0, String::len) + 1;
-        let key = source.and_then(|s| leanwisp::imported_modules(&s));
-        groups.entry(key).or_default().push((i, size));
+        let project = resolve_project(explicit_project, Some(file));
+        let header = source.and_then(|s| leanwisp::parse_header(&s));
+        groups.entry((project, header)).or_default().push((i, size));
     }
     leanwisp::schedule::assign(jobs, groups.into_values().collect())
 }
@@ -651,7 +691,7 @@ fn run_paths(opts: &Options, paths: &[PathBuf]) -> Result<Vec<Report>, String> {
         opts.jobs,
         std::thread::available_parallelism().map_or(1, usize::from),
     );
-    let groups = schedule(&files, jobs);
+    let groups = schedule_with_project(opts.project_dir.as_deref(), &files, jobs);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let reports = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -731,6 +771,9 @@ fn run(cli: Cli) -> Result<i32, String> {
     let (Source::FormatSource(opts) | Source::CheckSource(opts)) = command;
     if !policy::writable(opts.write, check, opts.input.source.is_some()) {
         return Err("--write requires format-source with --file or --paths".into());
+    }
+    if let Some(width) = opts.line_width {
+        validate_width(width)?;
     }
     if let Some(paths) = &opts.input.paths {
         let reports = run_paths(&opts, paths)?;

@@ -788,6 +788,18 @@ fn restore_comments(
     restore_comments_shifted(source, original, rendered, clean, &mut [])
 }
 
+fn normalize_comment_gap(gap: &str) -> String {
+    let mut out = String::with_capacity(gap.len());
+    let mut cursor = 0;
+    for span in comment_ranges(gap) {
+        out.push_str(&gap[cursor..span.start].replace("\r\n", "\n"));
+        out.push_str(&gap[span.clone()]);
+        cursor = span.end;
+    }
+    out.push_str(&gap[cursor..].replace("\r\n", "\n"));
+    out
+}
+
 fn restore_comments_shifted(
     source: &str,
     original: &[[usize; 2]],
@@ -799,22 +811,23 @@ fn restore_comments_shifted(
     let mut old_end = 0;
     let mut new_end = 0;
     for (old, new) in original.iter().zip(clean) {
-        let gap = &source[old_end..old[0]];
-        if comment_ranges(gap).next().is_some() {
-            let gap = if let Some((body, _)) = gap.rsplit_once('\n') {
+        let raw_gap = &source[old_end..old[0]];
+        if comment_ranges(raw_gap).next().is_some() {
+            let normalized = normalize_comment_gap(raw_gap);
+            let gap = if let Some((body, _)) = normalized.rsplit_once('\n') {
                 let line = rendered[..new[0]].rsplit('\n').next().unwrap_or("");
                 let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
                 format!("{body}\n{indent}")
             } else {
-                gap.to_owned()
+                normalized
             };
             edits.push((new_end, new[0], gap));
         }
         old_end = old[1];
         new_end = new[1];
     }
-    let gap = &source[old_end..];
-    let trailing_comment = comment_ranges(gap).last();
+    let gap = normalize_comment_gap(&source[old_end..]);
+    let trailing_comment = comment_ranges(&gap).last();
     if let Some(comment) = &trailing_comment {
         // Keep whitespace inside the last comment, but not blank lines after it.
         edits.push((new_end, rendered.len(), gap[..comment.end].to_owned()));
@@ -1064,17 +1077,53 @@ pub fn format_source_in(
     }
 }
 
-pub fn imported_modules(source: &str) -> Option<Vec<String>> {
-    fn trivia(mut text: &str) -> Option<&str> {
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImportSpec {
+    pub module: String,
+    pub is_public: bool,
+    pub is_meta: bool,
+    pub import_all: bool,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeaderInfo {
+    pub is_module: bool,
+    pub prelude: bool,
+    pub imports: Vec<ImportSpec>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefixHeader {
+    Parsed(HeaderInfo),
+    Unsupported,
+    Incomplete,
+}
+
+#[doc(hidden)]
+pub fn parse_header_prefix(source: &str, is_truncated: bool) -> PrefixHeader {
+    fn trivia(mut text: &str, is_truncated: bool) -> Result<&str, PrefixHeader> {
         loop {
             text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if text.starts_with("--") {
-                text = text.split_once('\n').map_or("", |(_, rest)| rest);
+                match text.split_once('\n') {
+                    Some((_, rest)) => text = rest,
+                    None => return Ok(""),
+                }
             } else if text.starts_with("/-") && !text.starts_with("/--") && !text.starts_with("/-!")
             {
-                text = &text[block_comment_end(text.as_bytes(), 0)?..];
+                let Some(end) = block_comment_end(text.as_bytes(), 0) else {
+                    return Err(if is_truncated {
+                        PrefixHeader::Incomplete
+                    } else {
+                        PrefixHeader::Unsupported
+                    });
+                };
+                text = &text[end..];
             } else {
-                return Some(text);
+                return Ok(text);
             }
         }
     }
@@ -1091,29 +1140,95 @@ pub fn imported_modules(source: &str) -> Option<Vec<String>> {
     // Match the header's token sequence, not physical lines. When an import
     // uses a name this fast path cannot map to a file (e.g. an escaped
     // identifier), let Lean parse it and don't use the result cache.
-    let mut rest = trivia(source)?;
-    for word in ["module", "prelude"] {
-        if let Some(tail) = keyword(rest, word) {
-            rest = trivia(tail)?;
+    let mut rest = match trivia(source, is_truncated) {
+        Ok(s) => s,
+        Err(out) => return out,
+    };
+    let mut is_module = false;
+    if let Some(tail) = keyword(rest, "module") {
+        if is_truncated && tail.is_empty() {
+            return PrefixHeader::Incomplete;
         }
+        is_module = true;
+        rest = match trivia(tail, is_truncated) {
+            Ok(s) => s,
+            Err(out) => return out,
+        };
     }
-    let mut modules = Vec::new();
+    let mut prelude = false;
+    if let Some(tail) = keyword(rest, "prelude") {
+        if is_truncated && tail.is_empty() {
+            return PrefixHeader::Incomplete;
+        }
+        prelude = true;
+        rest = match trivia(tail, is_truncated) {
+            Ok(s) => s,
+            Err(out) => return out,
+        };
+    }
+    let mut imports = Vec::new();
     loop {
         let mut head = rest;
-        for word in ["public", "meta"] {
-            if let Some(tail) = keyword(head, word) {
-                head = trivia(tail)?;
+        let mut is_public = false;
+        let mut is_meta = false;
+        if let Some(tail) = keyword(head, "public") {
+            if is_truncated && tail.is_empty() {
+                return PrefixHeader::Incomplete;
             }
+            is_public = true;
+            head = match trivia(tail, is_truncated) {
+                Ok(s) => s,
+                Err(out) => return out,
+            };
+        }
+        if let Some(tail) = keyword(head, "meta") {
+            if is_truncated && tail.is_empty() {
+                return PrefixHeader::Incomplete;
+            }
+            is_meta = true;
+            head = match trivia(tail, is_truncated) {
+                Ok(s) => s,
+                Err(out) => return out,
+            };
         }
         let Some(tail) = keyword(head, "import") else {
-            return (head.is_empty() || head.as_bytes()[0].is_ascii()).then_some(modules);
+            if is_truncated
+                && (head.is_empty()
+                    || ["module", "prelude", "public", "meta", "import"]
+                        .iter()
+                        .any(|kw| kw.starts_with(head)))
+            {
+                return PrefixHeader::Incomplete;
+            }
+            return PrefixHeader::Parsed(HeaderInfo {
+                is_module,
+                prelude,
+                imports,
+            });
         };
-        head = trivia(tail)?;
+        if is_truncated && tail.is_empty() {
+            return PrefixHeader::Incomplete;
+        }
+        head = match trivia(tail, is_truncated) {
+            Ok(s) => s,
+            Err(out) => return out,
+        };
+        let mut import_all = false;
         if let Some(tail) = keyword(head, "all") {
-            head = trivia(tail)?;
+            if is_truncated && tail.is_empty() {
+                return PrefixHeader::Incomplete;
+            }
+            import_all = true;
+            head = match trivia(tail, is_truncated) {
+                Ok(s) => s,
+                Err(out) => return out,
+            };
         }
         let len = head.bytes().take_while(|&c| ident_rest(c)).count();
         let (name, tail) = head.split_at(len);
+        if is_truncated && tail.is_empty() {
+            return PrefixHeader::Incomplete;
+        }
         if !name.split('.').all(|part| {
             part.bytes()
                 .next()
@@ -1123,12 +1238,34 @@ pub fn imported_modules(source: &str) -> Option<Vec<String>> {
             || tail.starts_with("/-")
             || tail.as_bytes()[0].is_ascii_whitespace())
         {
-            return None;
+            return PrefixHeader::Unsupported;
         }
-        modules.push(name.to_owned());
-        rest = trivia(tail)?;
+        imports.push(ImportSpec {
+            module: name.to_owned(),
+            is_public,
+            is_meta,
+            import_all,
+        });
+        rest = match trivia(tail, is_truncated) {
+            Ok(s) => s,
+            Err(out) => return out,
+        };
     }
 }
+
+#[doc(hidden)]
+pub fn parse_header(source: &str) -> Option<HeaderInfo> {
+    match parse_header_prefix(source, false) {
+        PrefixHeader::Parsed(header) => Some(header),
+        PrefixHeader::Unsupported | PrefixHeader::Incomplete => None,
+    }
+}
+
+pub fn imported_modules(source: &str) -> Option<Vec<String>> {
+    parse_header(source).map(|header| header.imports.into_iter().map(|i| i.module).collect())
+}
+
+const POOL_CAPACITY: usize = 4;
 
 #[derive(Default)]
 pub struct Pool {
@@ -1153,9 +1290,16 @@ impl Pool {
 
     fn put(&mut self, project: Option<&std::path::Path>, mut adapter: Adapter) {
         if adapter.synchronized && matches!(adapter.child.try_wait(), Ok(None)) {
+            if let Some(existing) = self
+                .adapters
+                .iter()
+                .position(|(key, _)| key.as_deref() == project)
+            {
+                self.adapters.remove(existing);
+            }
             self.adapters
                 .push((project.map(ToOwned::to_owned), adapter));
-            if self.adapters.len() > 1 {
+            if self.adapters.len() > POOL_CAPACITY {
                 self.adapters.remove(0);
             }
         }
@@ -1190,6 +1334,15 @@ pub fn format_document_with(
 }
 
 fn format_with(adapter: &mut Adapter, source: &str, width: usize) -> Result<Formatted, String> {
+    // Lean's Parser.mkInputContext normalizes CRLF to LF before computing byte
+    // positions, so align `source` with the parser's coordinate system up front.
+    let crlf_normalized;
+    let source = if source.contains("\r\n") {
+        crlf_normalized = source.replace("\r\n", "\n");
+        &crlf_normalized
+    } else {
+        source
+    };
     let mut keep = Keep::default();
     let mut reasons = std::collections::HashMap::new();
     loop {
