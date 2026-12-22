@@ -285,12 +285,43 @@ fn create_private_cache_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700).create(dir)?;
+        if let Some(root) = dir.parent()
+            && root.file_name().is_some_and(|name| name == "leanwisp")
+        {
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(dir)
+    }
+}
+
+fn cleanup_stale_cache_versions(root: &Path, active_version: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == active_version {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() && name_str.contains('+') {
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else if kind.is_file() && name_str.ends_with(".json") {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -337,6 +368,11 @@ fn store_cached(
     if create_private_cache_dir(dir).is_err() {
         return;
     }
+    if let Some(root) = dir.parent()
+        && let Some(active) = dir.file_name().and_then(|n| n.to_str())
+    {
+        cleanup_stale_cache_versions(root, active);
+    }
     let ticket = next_temp_ticket();
     let temporary = key.with_extension(format!("tmp-{}-{ticket}", std::process::id()));
     if let Ok(mut file) = open_private_new_file(&temporary) {
@@ -356,23 +392,42 @@ fn lean_path(dir: &Path) -> Option<String> {
     if let Some(path) = paths.lock().ok()?.get(dir) {
         return path.clone();
     }
-    let output = std::process::Command::new("lake")
+    let path = match std::process::Command::new("lake")
         .args(["env", "printenv", "LEAN_PATH"])
         .current_dir(dir)
         .output()
-        .ok()?;
-    let path = output
-        .status
-        .success()
-        .then(|| {
-            let mut path = String::from_utf8(output.stdout).ok()?;
-            if path.ends_with('\n') {
-                path.pop();
+    {
+        Ok(output) if output.status.success() => {
+            String::from_utf8(output.stdout).ok().map(|mut p| {
+                if p.ends_with('\n') {
+                    p.pop();
+                    if p.ends_with('\r') {
+                        p.pop();
+                    }
+                }
+                p
+            })
+        }
+        Ok(output) => {
+            if leanwisp::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "leanwisp: lake env printenv LEAN_PATH in {} exited with {}",
+                    dir.display(),
+                    output.status
+                );
             }
-            Some(path)
-        })
-        .flatten();
-    paths.lock().ok()?.insert(dir.to_owned(), path.clone());
+            None
+        }
+        Err(error) => {
+            if leanwisp::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("leanwisp: cannot run lake in {}: {error}", dir.display());
+            }
+            None
+        }
+    };
+    if let Ok(mut guard) = paths.lock() {
+        guard.insert(dir.to_owned(), path.clone());
+    }
     path
 }
 
@@ -450,7 +505,7 @@ fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathB
         None => String::new(),
     };
     let hash = leanwisp::cache::key(cache_version(), &adapter, width, source, imports);
-    Some(root.join(format!("{hash:016x}.json")))
+    Some(root.join(cache_version()).join(format!("{hash:016x}.json")))
 }
 
 fn artifact_stamp(path: &Path) -> std::io::Result<Option<leanwisp::cache::Stamp>> {
@@ -666,6 +721,68 @@ fn schedule(files: &[PathBuf], jobs: usize) -> Vec<Vec<usize>> {
     schedule_with_project(None, files, jobs)
 }
 
+const SCHEDULE_PREFIX_BYTES: usize = 8192;
+
+fn read_schedule_header(path: &Path) -> (usize, Option<leanwisp::HeaderInfo>) {
+    let Ok(meta) = input_metadata(path) else {
+        return (1, None);
+    };
+    if !meta.is_file() {
+        return (1, None);
+    }
+    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let size = file_len.saturating_add(1);
+    let open_result = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(normalized_path(path))
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)
+        }
+    };
+    let Ok(mut file) = open_result else {
+        return (size, None);
+    };
+    let mut buf = [0u8; SCHEDULE_PREFIX_BYTES];
+    let mut read_len = 0;
+    while read_len < buf.len() {
+        match file.read(&mut buf[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return (size, None),
+        }
+    }
+    let truncated = read_len == buf.len() && file_len > read_len;
+    let prefix = match std::str::from_utf8(&buf[..read_len]) {
+        Ok(s) => s,
+        Err(e) if truncated && e.error_len().is_none() => {
+            match std::str::from_utf8(&buf[..e.valid_up_to()]) {
+                Ok(s) => s,
+                Err(_) => return (size, None),
+            }
+        }
+        Err(_) => return (size, None),
+    };
+    let header = match leanwisp::parse_header_prefix(prefix, truncated) {
+        leanwisp::PrefixHeader::Parsed(h) => Some(h),
+        leanwisp::PrefixHeader::Unsupported => None,
+        leanwisp::PrefixHeader::Incomplete => {
+            drop(file);
+            read_regular(path)
+                .ok()
+                .and_then(|s| leanwisp::parse_header(&s))
+        }
+    };
+    (size, header)
+}
+
 type ScheduleKey = (Option<PathBuf>, Option<leanwisp::HeaderInfo>);
 
 fn schedule_with_project(
@@ -676,10 +793,8 @@ fn schedule_with_project(
     let mut groups: std::collections::BTreeMap<ScheduleKey, Vec<(usize, usize)>> =
         Default::default();
     for (i, file) in files.iter().enumerate() {
-        let source = read_regular(file).ok();
-        let size = source.as_ref().map_or(0, String::len) + 1;
+        let (size, header) = read_schedule_header(file);
         let project = resolve_project(explicit_project, Some(file));
-        let header = source.and_then(|s| leanwisp::parse_header(&s));
         groups.entry((project, header)).or_default().push((i, size));
     }
     leanwisp::schedule::assign(jobs, groups.into_values().collect())

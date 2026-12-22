@@ -559,7 +559,9 @@ def commandDocuments (memo : IO.Ref Memo) (ctx : Parser.InputContext) (verbatim 
           acc.insert (tag - lexemeTagBase) raw.utf8ByteSize
         let fmt := applyLayoutMarks source lengths (lines.contains i) fmt
         let doc := document (restoreLexemes (Std.HashMap.ofList entry.lexemes.toList) fmt)
-        memo.modify fun m => { m with documents := m.documents.insert documentKey doc }
+        memo.modify fun m =>
+          let documents := if m.documents.size >= 8192 then {} else m.documents
+          { m with documents := documents.insert documentKey doc }
         docs := docs.push doc
       | .error message =>
         docs := docs.push (document (.text original.pretty))
@@ -718,7 +720,10 @@ unsafe def formatRequest (loaded : IO.Ref Loaded) (cache : IO.Ref (Option (Strin
     (runs : IO.Ref (Array Run)) (session : IO.Ref Nat) (req : Request) : IO Json := do
   if req.session != (← session.get) then
     session.set req.session
-    if (← memo.get).formats.size > 100000 then memo.set {}
+    runs.set #[]
+    memo.modify fun m =>
+      let documents := if m.documents.size > 8192 then {} else m.documents
+      { formats := {}, documents }
   let source := req.source
   let bytes := source.toUTF8
   let ctx := Parser.mkInputContext source "input.lean"
@@ -759,8 +764,9 @@ unsafe def formatRequest (loaded : IO.Ref Loaded) (cache : IO.Ref (Option (Strin
     let seed := hash (String.Pos.Raw.extract source 0 ps.pos)
     let (entries, _) ← (collect seed reused).run { inputCtx := ctx } |>.run initial
     pure entries
-  runs.modify fun rs => (rs.filter (·.source != bytes)).push { source := bytes, entries } |>.extract
-    (rs.size - 3) (rs.size + 1)
+  runs.modify fun rs =>
+    let rs' := (rs.filter (·.source != bytes)).push { source := bytes, entries }
+    rs'.extract (rs'.size - 4) rs'.size
   let commands := entries.map (·.command)
   let (headerFmt, _) ← (PrettyPrinter.format Parser.Module.header.formatter (withoutTrivia header)).toIO
     { fileName := "input.lean", fileMap := ctx.fileMap } { env }

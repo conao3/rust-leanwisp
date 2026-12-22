@@ -455,16 +455,39 @@ fn measure_groups(groups: &[Group<'_>], col: usize, mut width: usize) -> Space {
         ..Space::default()
     }
 }
-fn regroup<'a>(mut g: Group<'a>, groups: &mut Vec<Group<'a>>, col: usize, width: usize) {
-    g.flat = Some(!g.fill);
+fn group_fits(
+    g: &Group<'_>,
+    trial_flat: bool,
+    groups: &[Group<'_>],
+    col: usize,
+    width: usize,
+) -> bool {
     let w = width.saturating_sub(col);
-    let r = measure_groups(std::slice::from_ref(&g), col, w);
+    let origin = w as i64 + col as i64;
+    let mut rem = w;
+    let mut r = Space::default();
+    for i in g.items.iter().rev() {
+        let step = measure(i.doc, trial_flat && !g.fill, origin - i.indent, rem);
+        r.size += step.size;
+        if step.line || step.size > rem {
+            r = Space {
+                size: r.size,
+                ..step
+            };
+            break;
+        }
+        rem -= step.size;
+    }
     let following = if layout::needs_context(r.line, r.size, w) {
         measure_groups(groups, col, w - r.size).size
     } else {
         0
     };
-    g.flat = Some(layout::fits(r.hard, r.size + following, w));
+    layout::fits(r.hard, r.size + following, w)
+}
+
+fn regroup<'a>(mut g: Group<'a>, groups: &mut Vec<Group<'a>>, col: usize, width: usize) {
+    g.flat = Some(group_fits(&g, !g.fill, groups, col, width));
     groups.push(g);
 }
 /// Render Lean's all-or-none and fill groups, measuring their remaining context.
@@ -572,16 +595,15 @@ fn render_marked(doc: &Value, width: usize) -> (String, Vec<usize>) {
                     }
                 }
                 if g.fill && flat {
-                    let mut trial = groups.clone();
-                    regroup(
-                        g.clone(),
-                        &mut trial,
+                    flat = group_fits(
+                        &g,
+                        !g.fill,
+                        &groups,
                         col.max(pending),
                         width.saturating_sub(1),
                     );
-                    flat = trial.last().unwrap().flat == Some(true);
                     if flat {
-                        g = trial.pop().unwrap();
+                        g.flat = Some(true);
                     }
                 }
                 if flat {
@@ -892,24 +914,27 @@ fn failure(blame: Blame, reason: &str) -> Failure {
     }
 }
 
-fn error_offset(text: &str, message: &str) -> Option<usize> {
-    let rest = message.split("input.lean:").nth(1)?;
-    let mut parts = rest.splitn(3, ':');
-    let line: usize = parts.next()?.parse().ok()?;
-    let column: usize = parts.next()?.parse().ok()?;
-    let mut lines = text.split('\n');
-    let start: usize = (0..line.checked_sub(1)?)
-        .map_while(|_| lines.next().map(|line| line.len() + 1))
-        .sum();
-    let line_text = lines.next()?;
-    Some(
-        start
-            + line_text
-                .chars()
-                .take(column)
-                .map(char::len_utf8)
-                .sum::<usize>(),
-    )
+#[doc(hidden)]
+pub fn error_offset(text: &str, message: &str) -> Option<usize> {
+    message.split("input.lean:").skip(1).find_map(|rest| {
+        let mut parts = rest.splitn(3, ':');
+        let line: usize = parts.next()?.parse().ok()?;
+        let column: usize = parts.next()?.parse().ok()?;
+        let mut lines = text.split('\n');
+        let mut start = 0usize;
+        for _ in 0..line.checked_sub(1)? {
+            start += lines.next()?.len() + 1;
+        }
+        let line_text = lines.next()?;
+        Some(
+            start
+                + line_text
+                    .chars()
+                    .take(column)
+                    .map(char::len_utf8)
+                    .sum::<usize>(),
+        )
+    })
 }
 
 fn reparse(
@@ -1383,8 +1408,8 @@ fn format_with(adapter: &mut Adapter, source: &str, width: usize) -> Result<Form
                 }
                 let next = fallback::escalate(&keep, &indices)
                     .ok_or_else(|| format!("{reason}; input unchanged"))?;
-                for index in &next.lines[keep.lines.len()..] {
-                    reasons.insert(*index, reason.clone());
+                for &index in &indices {
+                    reasons.insert(index, reason.clone());
                 }
                 keep = next;
             }
