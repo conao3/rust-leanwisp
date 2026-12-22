@@ -212,50 +212,91 @@ impl Drop for Adapter {
     }
 }
 
-// Keep `:= by` / `:= do` together in the document, so their space is included
-// in width decisions instead of attaching them after the line has been rendered.
+fn leaf_text(v: &Value) -> &str {
+    if tag(v) == "text" {
+        v[1].as_str().unwrap_or("")
+    } else {
+        ""
+    }
+}
+
+// Keep `:= by`, `:= do` and `:= Id.run do` together in the document, so their
+// space is included in width decisions instead of attaching them after the line
+// has been rendered.
 fn attach_block_introducers(doc: &mut Value) {
-    fn leaves(doc: &Value, path: String, result: &mut Vec<(String, String)>) {
-        match tag(doc) {
+    let mut leaves: Vec<&mut Value> = Vec::new();
+    let mut stack = vec![doc];
+    while let Some(node) = stack.pop() {
+        match tag(node) {
             "append" => {
-                leaves(&doc[1], format!("{path}/1"), result);
-                leaves(&doc[2], format!("{path}/2"), result);
+                if let Some(arr) = node.as_array_mut()
+                    && let [_, left, right, ..] = arr.as_mut_slice()
+                {
+                    stack.push(right);
+                    stack.push(left);
+                }
             }
-            "nest" => leaves(&doc[2], format!("{path}/2"), result),
-            "group" => leaves(&doc[1], format!("{path}/1"), result),
-            "text" => result.push((path, doc[1].as_str().unwrap_or("").to_owned())),
-            "line" | "align" | "break" | "block" | "softblock" | "attrline" => {
-                result.push((path, String::new()))
+            "nest" => {
+                if let Some(arr) = node.as_array_mut()
+                    && let [_, _, child, ..] = arr.as_mut_slice()
+                {
+                    stack.push(child);
+                }
+            }
+            "group" => {
+                if let Some(arr) = node.as_array_mut()
+                    && let [_, child, ..] = arr.as_mut_slice()
+                {
+                    stack.push(child);
+                }
+            }
+            "text" | "line" | "align" | "break" | "block" | "softblock" | "attrline" => {
+                leaves.push(node);
             }
             _ => {}
         }
     }
-    let mut items = Vec::new();
-    leaves(doc, String::new(), &mut items);
-    let mut previous = None;
-    for (i, (path, text)) in items.iter().enumerate() {
+    let mut previous: Option<usize> = None;
+    let mut i = 0;
+    while i < leaves.len() {
+        let text = leaf_text(leaves[i]);
         if text.trim().is_empty() {
+            i += 1;
             continue;
         }
-        let run_do = text == "Id.run"
-            && items[i + 1..]
-                .iter()
-                .find(|(_, t)| !t.trim().is_empty())
-                .is_some_and(|(_, t)| t.trim() == "do");
-        if (run_do || matches!(text.as_str(), "by" | "do"))
+        if text == "Id.run"
             && let Some(j) = previous
+            && leaf_text(leaves[j]).trim() == ":="
+            && let Some(offset) = leaves[i + 1..]
+                .iter()
+                .position(|v| !leaf_text(v).trim().is_empty())
+            && leaf_text(leaves[i + 1 + offset]).trim() == "do"
         {
-            let (prev_path, prev_text): &(String, String) = &items[j];
-            if prev_text.trim() == ":=" {
-                *doc.pointer_mut(prev_path).unwrap() =
-                    serde_json::json!(["text", prev_text.trim_end()]);
-                for (gap, _) in &items[j + 1..i] {
-                    *doc.pointer_mut(gap).unwrap() = serde_json::json!(["nil"]);
-                }
-                *doc.pointer_mut(path).unwrap() = serde_json::json!(["text", format!(" {text}")]);
+            let k = i + 1 + offset;
+            let prev_trimmed = leaf_text(leaves[j]).trim_end().to_owned();
+            *leaves[j] = serde_json::json!(["text", prev_trimmed]);
+            for gap in &mut leaves[j + 1..k] {
+                **gap = serde_json::json!(["nil"]);
             }
+            *leaves[k] = serde_json::json!(["text", " Id.run do"]);
+            previous = Some(k);
+            i = k + 1;
+            continue;
+        }
+        if matches!(text, "by" | "do")
+            && let Some(j) = previous
+            && leaf_text(leaves[j]).trim() == ":="
+        {
+            let prev_trimmed = leaf_text(leaves[j]).trim_end().to_owned();
+            let attached = format!(" {text}");
+            *leaves[j] = serde_json::json!(["text", prev_trimmed]);
+            for gap in &mut leaves[j + 1..i] {
+                **gap = serde_json::json!(["nil"]);
+            }
+            *leaves[i] = serde_json::json!(["text", attached]);
         }
         previous = Some(i);
+        i += 1;
     }
 }
 
@@ -285,61 +326,73 @@ struct Space {
 fn tag(doc: &Value) -> &str {
     doc[0].as_str().unwrap_or("nil")
 }
-fn measure(doc: &Value, flat: bool, margin: i64, width: usize) -> Space {
-    match tag(doc) {
-        "text" => {
-            let s = doc[1].as_str().unwrap_or("");
-            let line = s.contains('\n');
-            Space {
-                line,
-                hard: flat && line,
-                size: s.split('\n').next().unwrap_or("").chars().count(),
+fn measure(doc: &Value, flat: bool, margin: i64, mut width: usize) -> Space {
+    let mut stack = vec![(doc, flat, margin)];
+    let mut total = 0;
+    while let Some((node, flat, margin)) = stack.pop() {
+        let r = match tag(node) {
+            "append" => {
+                stack.push((&node[2], flat, margin));
+                stack.push((&node[1], flat, margin));
+                continue;
+            }
+            "nest" => {
+                stack.push((&node[2], flat, margin - node[1].as_i64().unwrap_or(0)));
+                continue;
+            }
+            "group" => {
+                stack.push((&node[1], true, margin));
+                continue;
+            }
+            "text" => {
+                let s = node[1].as_str().unwrap_or("");
+                let line = s.contains('\n');
+                Space {
+                    line,
+                    hard: flat && line,
+                    size: s.split('\n').next().unwrap_or("").chars().count(),
+                    ..Space::default()
+                }
+            }
+            "command" => Space {
+                line: true,
+                end: true,
                 ..Space::default()
-            }
-        }
-        "command" => Space {
-            line: true,
-            end: true,
-            ..Space::default()
-        },
-        "line" | "softblock" | "attrline" => Space {
-            line: !flat,
-            size: usize::from(flat),
-            ..Space::default()
-        },
-        "break" | "block" => Space {
-            line: true,
-            hard: flat && tag(doc) == "break",
-            ..Space::default()
-        },
-        "align" if !flat || doc[1].as_bool().unwrap_or(false) => {
-            if (width as i64) > margin {
-                Space {
-                    size: (width as i64 - margin) as usize,
-                    ..Space::default()
-                }
-            } else {
-                Space {
-                    line: true,
-                    ..Space::default()
+            },
+            "line" | "softblock" | "attrline" => Space {
+                line: !flat,
+                size: usize::from(flat),
+                ..Space::default()
+            },
+            "break" | "block" => Space {
+                line: true,
+                hard: flat && tag(node) == "break",
+                ..Space::default()
+            },
+            "align" if !flat || node[1].as_bool().unwrap_or(false) => {
+                if (width as i64) > margin {
+                    Space {
+                        size: (width as i64 - margin) as usize,
+                        ..Space::default()
+                    }
+                } else {
+                    Space {
+                        line: true,
+                        ..Space::default()
+                    }
                 }
             }
+            _ => Space::default(),
+        };
+        total += r.size;
+        if r.line || r.size > width {
+            return Space { size: total, ..r };
         }
-        "append" => {
-            let a = measure(&doc[1], flat, margin, width);
-            if a.line || a.size > width {
-                a
-            } else {
-                let b = measure(&doc[2], flat, margin, width - a.size);
-                Space {
-                    size: a.size + b.size,
-                    ..b
-                }
-            }
-        }
-        "nest" => measure(&doc[2], flat, margin - doc[1].as_i64().unwrap_or(0), width),
-        "group" => measure(&doc[1], true, margin, width),
-        _ => Space::default(),
+        width -= r.size;
+    }
+    Space {
+        size: total,
+        ..Space::default()
     }
 }
 fn measure_groups(groups: &[Group<'_>], col: usize, mut width: usize) -> Space {
@@ -622,16 +675,29 @@ fn token_positions(source: &str, parsed: &Parsed, rendered: &str) -> Option<Vec<
     Some(positions)
 }
 
-fn layout_blocks(source: &str, parsed: &Parsed, rendered: String) -> String {
+fn layout_blocks(source: &str, parsed: &Parsed, rendered: String, marks: &mut [usize]) -> String {
     let Some(positions) = token_positions(source, parsed, &rendered) else {
         return rendered;
     };
+    let excluded: Vec<[usize; 2]> = parsed
+        .kept
+        .iter()
+        .map(|(index, _, _)| *index)
+        .chain(parsed.lines.iter().copied())
+        .filter_map(|index| parsed.commands.get(index).copied())
+        .collect();
     let mut edits = Vec::new();
     for block in &parsed.blocks {
-        let Some(first) = parsed.tokens.iter().position(|t| t[0] == block[0]) else {
+        if excluded
+            .iter()
+            .any(|cmd| block[0] < cmd[1] && cmd[0] < block[1])
+        {
+            continue;
+        }
+        let Ok(first) = parsed.tokens.binary_search_by_key(&block[0], |t| t[0]) else {
             continue;
         };
-        let Some(last) = parsed.tokens.iter().rposition(|t| t[1] == block[1]) else {
+        let Ok(last) = parsed.tokens.binary_search_by_key(&block[1], |t| t[1]) else {
             continue;
         };
         if first >= last {
@@ -658,6 +724,15 @@ fn layout_blocks(source: &str, parsed: &Parsed, rendered: String) -> String {
         }
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    edits.dedup_by_key(|e| e.0);
+    for offset in marks.iter_mut() {
+        let original_offset = *offset;
+        for (start, end, text) in &edits {
+            if *end <= original_offset {
+                *offset = (*offset + text.len()).saturating_sub(end - start);
+            }
+        }
+    }
     let mut result = rendered;
     for (start, end, text) in edits {
         result.replace_range(start..end, &text);
@@ -810,14 +885,31 @@ fn reparse(
 }
 
 fn command_comments(text: &str, parsed: &Parsed) -> Vec<Vec<String>> {
-    let starts: Vec<usize> = parsed.commands.iter().map(|c| c[0]).collect();
-    (0..starts.len())
-        .map(|i| {
-            let start = if i == 0 { 0 } else { starts[i] };
-            let stop = starts.get(i + 1).copied().unwrap_or(text.len());
-            comments(&[text[start.min(stop)..stop].to_owned()])
-        })
-        .collect()
+    let mut by_command = vec![Vec::new(); parsed.commands.len()];
+    if by_command.is_empty() {
+        return by_command;
+    }
+    let mut push_gap = |gap_start: usize, gap_end: usize| {
+        if gap_start >= gap_end {
+            return;
+        }
+        let gap = &text[gap_start..gap_end];
+        for span in comment_ranges(gap) {
+            let pos = gap_start + span.start;
+            let index = parsed
+                .commands
+                .partition_point(|c| c[0] <= pos)
+                .saturating_sub(1);
+            by_command[index].push(gap[span].to_owned());
+        }
+    };
+    let mut old_end = 0;
+    for token in &parsed.tokens {
+        push_gap(old_end, token[0]);
+        old_end = token[1];
+    }
+    push_gap(old_end, text.len());
+    by_command
 }
 
 fn attempt(
@@ -828,9 +920,9 @@ fn attempt(
 ) -> Result<(String, Parsed), Failure> {
     let original = adapter.parse(source, keep, true).map_err(Failure::Fatal)?;
     let started = std::time::Instant::now();
-    let (rendered, marks) = render_marked(&original.document, width);
+    let (rendered, mut marks) = render_marked(&original.document, width);
     trace(|| format!("rendered in {:.2?}", started.elapsed()));
-    let rendered = layout_blocks(source, &original, rendered);
+    let rendered = layout_blocks(source, &original, rendered, &mut marks);
     let marks_rendered = marks.clone();
     let starts = Some(marks);
     let clean = match token_positions(source, &original, &rendered) {
@@ -883,8 +975,8 @@ fn attempt(
         });
     }
     // A formatter must settle after one pass, including its handling of comments.
-    let (next, marks) = render_marked(&checked.document, width);
-    let next = layout_blocks(&formatted, &checked, next);
+    let (next, mut marks) = render_marked(&checked.document, width);
+    let next = layout_blocks(&formatted, &checked, next, &mut marks);
     let starts = Some(marks);
     let next_clean = match token_positions(&formatted, &checked, &next) {
         Some(tokens) => tokens,

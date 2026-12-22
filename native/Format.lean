@@ -140,12 +140,16 @@ partial def restoreLexemes (ids : Std.HashMap Nat String) : Std.Format → Std.F
   | .group child behavior => .group (restoreLexemes ids child) behavior
   | fmt => fmt
 
-partial def tokens : Syntax → Array Json
-  | .node _ kind args => if kind == choiceKind then tokens args[0]! else args.foldl (fun acc s => acc ++ tokens s) #[]
+partial def tokenRanges : Syntax → Array (Nat × Nat)
+  | .node _ kind args =>
+    if kind == choiceKind then tokenRanges args[0]!
+    else args.foldl (fun acc s => acc ++ tokenRanges s) #[]
   | stx => match stx.getRange? with
-    | some r => if r.start == r.stop then #[] else
-      #[Json.arr #[toJson r.start.byteIdx, toJson r.stop.byteIdx]]
+    | some r => if r.start == r.stop then #[] else #[(r.start.byteIdx, r.stop.byteIdx)]
     | none => #[]
+
+def tokens (stx : Syntax) : Array Json :=
+  (tokenRanges stx).map fun (a, b) => Json.arr #[toJson a, toJson b]
 
 partial def blocks : Syntax → Array Json
   | .node _ kind args =>
@@ -392,17 +396,55 @@ def blankLineBetween (gap : String) : Bool :=
   let lines := gap.splitOn "\n"
   lines.length > 2 && (lines.drop 1 |>.dropLast).any (·.all Char.isWhitespace)
 
-def offRegions (source : String) : Array (Nat × Nat) := Id.run do
+def isAsciiBlank (b : UInt8) : Bool := b == 32 || b == 9 || b == 13
+
+def offRegions (source : String) (ranges : Array (Nat × Nat)) : Array (Nat × Nat) := Id.run do
+  let bytes := source.toUTF8
+  let mut gaps : Array (Nat × Nat) := #[]
+  let mut cursor := 0
+  for (s, e) in ranges do
+    if cursor < s then gaps := gaps.push (cursor, s)
+    if cursor < e then cursor := e
+  if cursor < bytes.size then gaps := gaps.push (cursor, bytes.size)
   let mut regions := #[]
   let mut start : Option Nat := none
-  let mut pos := 0
-  for line in source.splitOn "\n" do
-    let text := line.trimAscii.toString
-    if text == "-- leanwisp: off" && start.isNone then start := some pos
-    if text == "-- leanwisp: on" then
-      if let some s := start then regions := regions.push (s, pos)
-      start := none
-    pos := pos + line.utf8ByteSize + 1
+  for (gapStart, gapStop) in gaps do
+    let mut i := gapStart
+    let mut depth := 0
+    while i < gapStop do
+      if depth > 0 then
+        if i + 1 < gapStop && bytes.get! i == 47 && bytes.get! (i + 1) == 45 then
+          depth := depth + 1
+          i := i + 2
+        else if i + 1 < gapStop && bytes.get! i == 45 && bytes.get! (i + 1) == 47 then
+          depth := depth - 1
+          i := i + 2
+        else
+          i := i + 1
+      else if i + 1 < gapStop && bytes.get! i == 47 && bytes.get! (i + 1) == 45 then
+        depth := 1
+        i := i + 2
+      else if i + 1 < gapStop && bytes.get! i == 45 && bytes.get! (i + 1) == 45 then
+        let mut lineStart := i
+        while lineStart > 0 && bytes.get! (lineStart - 1) != 10 do
+          lineStart := lineStart - 1
+        let mut lineOnlyWhitespace : Bool := decide (lineStart >= gapStart)
+        let mut k := lineStart
+        while lineOnlyWhitespace && k < i do
+          if !isAsciiBlank (bytes.get! k) then lineOnlyWhitespace := false
+          k := k + 1
+        let mut lineEnd := i + 2
+        while lineEnd < bytes.size && bytes.get! lineEnd != 10 do
+          lineEnd := lineEnd + 1
+        if lineOnlyWhitespace then
+          let text := (String.Pos.Raw.extract source ⟨i⟩ ⟨lineEnd⟩).trimAscii.toString
+          if text == "-- leanwisp: off" && start.isNone then start := some lineStart
+          if text == "-- leanwisp: on" then
+            if let some s := start then regions := regions.push (s, lineStart)
+            start := none
+        i := lineEnd + 1
+      else
+        i := i + 1
   if let some s := start then regions := regions.push (s, source.utf8ByteSize + 1)
   return regions
 
@@ -526,16 +568,22 @@ def commandDocuments (memo : IO.Ref Memo) (ctx : Parser.InputContext) (verbatim 
 
 def appendJson (a b : Json) : Json := Json.arr #[toJson "append", a, b]
 
+partial def balancedAppend (parts : Array Json) (lo hi : Nat) : Json :=
+  if hi - lo <= 1 then parts[lo]!
+  else
+    let mid := lo + (hi - lo) / 2
+    appendJson (balancedAppend parts lo mid) (balancedAppend parts mid hi)
+
 def joinDocuments (source : String) (commands : Array Syntax) (docs : Array Json) : Json := Id.run do
-  let mut out := Json.arr #[toJson "nil"]
+  let mut parts : Array Json := #[]
   for doc in docs, i in [0:docs.size] do
     if i > 0 then
       let gap := String.Pos.Raw.extract source (commands[i - 1]!.getTailPos?.getD 0)
         (commands[i]!.getPos?.getD 0)
-      out := appendJson out (Json.arr #[toJson "line"])
-      if blankLineBetween gap then out := appendJson out (Json.arr #[toJson "line"])
-    out := appendJson out (appendJson (Json.arr #[toJson "command", toJson i]) doc)
-  return out
+      parts := parts.push (Json.arr #[toJson "line"])
+      if blankLineBetween gap then parts := parts.push (Json.arr #[toJson "line"])
+    parts := parts.push (appendJson (Json.arr #[toJson "command", toJson i]) doc)
+  return if parts.isEmpty then Json.arr #[toJson "nil"] else balancedAppend parts 0 parts.size
 
 def commandRange (cmd : Syntax) : Json :=
   Json.arr #[toJson (cmd.getPos?.getD 0).byteIdx, toJson (cmd.getTailPos?.getD 0).byteIdx]
@@ -699,7 +747,7 @@ unsafe def formatRequest (loaded : IO.Ref Loaded) (cache : IO.Ref (Option (Strin
     let same := commonPrefix run.source bytes
     if same < ps.pos.byteIdx then continue
     let mut k := 0
-    while run.entries[k + 1]?.any (·.stop <= same) do k := k + 1
+    while run.entries[k + 1]?.any (·.stop < same) do k := k + 1
     if same == bytes.size && same == run.source.size then k := run.entries.size
     if k > reused.size then
       reused := run.entries.extract 0 k
@@ -723,7 +771,10 @@ unsafe def formatRequest (loaded : IO.Ref Loaded) (cache : IO.Ref (Option (Strin
     | _, _ => headerFmt
   let headerLexemes := Std.HashMap.ofList (lexemes source header).toList
   let (documentJson, kept) ← if !req.document then pure (Json.arr #[toJson "nil"], #[]) else do
-    let (docs, kept) ← commandDocuments memo ctx req.verbatim req.lines (offRegions source) entries
+    let allTokenRanges := entries.foldl (init := tokenRanges header) fun acc e =>
+      acc ++ tokenRanges e.command
+    let (docs, kept) ← commandDocuments memo ctx req.verbatim req.lines
+      (offRegions source allTokenRanges) entries
     pure (appendJson (document (restoreLexemes headerLexemes headerFmt))
       (joinDocuments source commands docs), kept)
   let flat (f : Entry → Array Json) := entries.foldl (init := #[]) fun acc e => acc ++ f e
