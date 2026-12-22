@@ -710,6 +710,20 @@ fn warn_kept(report: &Report) {
     }
 }
 
+enum StdoutOutcome {
+    Written,
+    BrokenPipe,
+}
+
+fn write_stdout(bytes: &[u8]) -> Result<StdoutOutcome, String> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Ok(()) => Ok(StdoutOutcome::Written),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(StdoutOutcome::BrokenPipe),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn run(cli: Cli) -> Result<i32, String> {
     leanwisp::DEBUG.store(cli.debug, std::sync::atomic::Ordering::Relaxed);
     let Commands::Source { command } = cli.command;
@@ -720,7 +734,7 @@ fn run(cli: Cli) -> Result<i32, String> {
     }
     if let Some(paths) = &opts.input.paths {
         let reports = run_paths(&opts, paths)?;
-        match cli.output {
+        let out_text = match cli.output {
             Output::Json => {
                 let files: Vec<_> = reports
                     .iter()
@@ -733,11 +747,13 @@ fn run(cli: Cli) -> Result<i32, String> {
                         })
                     })
                     .collect();
-                println!("{}", json!({ "Files": files }));
+                format!("{}\n", json!({ "Files": files }))
             }
             Output::Text | Output::Table => {
+                use std::fmt::Write as _;
+                let mut buf = String::new();
                 if matches!(cli.output, Output::Table) {
-                    println!("Status\tKept\tPath");
+                    buf.push_str("Status\tKept\tPath\n");
                 }
                 for r in &reports {
                     let status = match policy::status(outcome(r), opts.write) {
@@ -747,9 +763,21 @@ fn run(cli: Cli) -> Result<i32, String> {
                         Status::Unchanged => "unchanged",
                     };
                     let path = r.path.as_ref().map(|p| p.display().to_string());
-                    println!("{status}\t{}\t{}", r.kept.len(), path.unwrap_or_default());
+                    let _ = writeln!(
+                        buf,
+                        "{status}\t{}\t{}",
+                        r.kept.len(),
+                        path.unwrap_or_default()
+                    );
                 }
+                buf
             }
+        };
+        if matches!(
+            write_stdout(out_text.as_bytes())?,
+            StdoutOutcome::BrokenPipe
+        ) {
+            return Ok(0);
         }
         for r in &reports {
             warn_kept(r);
@@ -811,15 +839,19 @@ fn run(cli: Cli) -> Result<i32, String> {
         });
     }
     warn_kept(&report);
-    match cli.output {
-        Output::Json => println!(
-            "{}",
+    let out_text = match cli.output {
+        Output::Json => format!(
+            "{}\n",
             json!({"Changed": report.changed, "Source": report.source, "Kept": kept_json(&report.kept)})
         ),
-        Output::Text => std::io::stdout()
-            .write_all(report.source.as_bytes())
-            .map_err(|e| e.to_string())?,
-        Output::Table => println!("Changed\tKept\n{}\t{}", report.changed, report.kept.len()),
+        Output::Text => report.source.clone(),
+        Output::Table => format!("Changed\tKept\n{}\t{}\n", report.changed, report.kept.len()),
+    };
+    if matches!(
+        write_stdout(out_text.as_bytes())?,
+        StdoutOutcome::BrokenPipe
+    ) {
+        return Ok(0);
     }
     Ok(policy::exit_code(check, opts.write, vec![outcome(&report)]))
 }

@@ -78,8 +78,29 @@ fn comments(trivia: &[String]) -> Vec<String> {
         .collect()
 }
 
+const BUNDLED_ADAPTER_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/native/Format.lean");
+
+fn resolve_adapter_command(
+    configured: Option<std::ffi::OsString>,
+    fallback_source: &std::path::Path,
+) -> Result<Command, String> {
+    if let Some(binary) = configured.filter(|v| !v.is_empty()) {
+        return Ok(Command::new(binary));
+    }
+    if !fallback_source.is_file() {
+        return Err(format!(
+            "Lean syntax adapter not found (missing {}); build it with `lake -d native build` and set LEANWISP_SYNTAX to `native/.lake/build/bin/leanwisp-syntax`, or install leanwisp with Nix",
+            fallback_source.display()
+        ));
+    }
+    let mut cmd = Command::new("lean");
+    cmd.arg("--run").arg(fallback_source);
+    Ok(cmd)
+}
+
 struct Adapter {
     session: u64,
+    synchronized: bool,
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     stdout: std::io::BufReader<std::process::ChildStdout>,
@@ -87,16 +108,10 @@ struct Adapter {
 
 impl Adapter {
     fn start(project: Option<&std::path::Path>) -> Result<Adapter, String> {
-        let mut command = if let Some(binary) = std::env::var_os("LEANWISP_SYNTAX") {
-            Command::new(binary)
-        } else {
-            let mut cmd = Command::new("lean");
-            cmd.args([
-                "--run",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/native/Format.lean"),
-            ]);
-            cmd
-        };
+        let mut command = resolve_adapter_command(
+            std::env::var_os("LEANWISP_SYNTAX"),
+            std::path::Path::new(BUNDLED_ADAPTER_SOURCE),
+        )?;
         if let Some(dir) = project {
             let program = command.get_program().to_owned();
             let args: Vec<_> = command.get_args().map(|s| s.to_owned()).collect();
@@ -104,20 +119,27 @@ impl Adapter {
             lake.arg("env").arg(program).args(args).current_dir(dir);
             command = lake;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // Ensure a killed editor/filter does not leave a parser process behind.
-            // Note: PR_SET_PDEATHSIG fires when the spawning thread exits, so
-            // each worker thread owns and drops its own Pool before returning.
+            // Put the adapter (and any `lake env` child) in its own process group so
+            // Drop terminates the full subtree. Note: PR_SET_PDEATHSIG on Linux fires
+            // when the spawning thread exits, so each worker thread owns its own Pool.
+            #[cfg(target_os = "linux")]
             let parent_pid = unsafe { libc::getpid() };
             unsafe {
                 command.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    if libc::setpgid(0, 0) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    if libc::getppid() != parent_pid {
-                        libc::raise(libc::SIGKILL);
+                    #[cfg(target_os = "linux")]
+                    {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent_pid {
+                            libc::raise(libc::SIGKILL);
+                        }
                     }
                     Ok(())
                 });
@@ -134,6 +156,7 @@ impl Adapter {
         let stdout = std::io::BufReader::new(child.stdout.take().ok_or("missing parser stdout")?);
         Ok(Adapter {
             session: 0,
+            synchronized: true,
             child,
             stdin,
             stdout,
@@ -150,6 +173,7 @@ impl Adapter {
             "document": document,
             "session": self.session,
         });
+        self.synchronized = false;
         writeln!(self.stdin, "{request}").map_err(|e| format!("Lean parser stopped: {e}"))?;
         self.stdin.flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
@@ -160,11 +184,15 @@ impl Adapter {
         if read == 0 {
             return Err("Lean parser exited".into());
         }
+        let complete_line = line.ends_with('\n');
         let mut de = serde_json::Deserializer::from_str(&line);
         de.disable_recursion_limit();
         let response =
             Value::deserialize(&mut de).map_err(|e| format!("invalid parser response: {e}"))?;
+        de.end()
+            .map_err(|e| format!("invalid parser response: {e}"))?;
         if let Some(error) = response.get("Error").and_then(Value::as_str) {
+            self.synchronized = complete_line;
             return Err(error.to_owned());
         }
         let mut parsed: Parsed = serde_json::from_value(response)
@@ -188,6 +216,7 @@ impl Adapter {
         {
             return Err("invalid parser response: invalid kept command offset".into());
         }
+        self.synchronized = complete_line;
         attach_block_introducers(&mut parsed.document);
         trace(|| format!("parsed {} bytes in {:.2?}", source.len(), started.elapsed()));
         Ok(parsed)
@@ -207,6 +236,14 @@ fn valid_ranges(length: usize, ranges: &[[usize; 2]]) -> bool {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id())
+            && pid > 0
+        {
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1115,7 +1152,7 @@ impl Pool {
     }
 
     fn put(&mut self, project: Option<&std::path::Path>, mut adapter: Adapter) {
-        if matches!(adapter.child.try_wait(), Ok(None)) {
+        if adapter.synchronized && matches!(adapter.child.try_wait(), Ok(None)) {
             self.adapters
                 .push((project.map(ToOwned::to_owned), adapter));
             if self.adapters.len() > 1 {
