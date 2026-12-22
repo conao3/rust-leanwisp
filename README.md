@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="#installation">Installation</a> |
   <a href="#usage">Usage</a> |
   <a href="#layout">Layout</a> |
   <a href="#commands-leanwisp-cant-format">Fallbacks</a> |
@@ -35,35 +36,50 @@ The name pairs `Lean` with `wisp`, a small guiding light (a sibling of [Leansail
 
 ## Installation
 
-Install the Rust CLI from crates.io with Cargo.
+The Nix package bundles the compiled native Lean adapter and the Lean 4.35.0
+toolchain, and configures `LEANWISP_SYNTAX` automatically:
+
+```sh
+nix profile install github:conao3/rust-leanwisp
+```
+
+You can also install the Rust CLI from crates.io with Cargo:
 
 ```sh
 cargo install leanwisp
 ```
 
-The CLI also needs the native Lean adapter. From a matching
-checkout of this repository with Lean and Lake 4.35.0 on your PATH, run
+When installed with Cargo, build the native Lean adapter from a matching checkout
+(or the unpacked crate source, which includes `native/`) with Lean and Lake 4.35.0
+on your `PATH`, and point `LEANWISP_SYNTAX` to the compiled executable as an
+absolute path:
 
 ```sh
 lake -d native build
 export LEANWISP_SYNTAX="$PWD/native/.lake/build/bin/leanwisp-syntax"
 ```
 
-The Nix package includes the native adapter and Lean toolchain.
+If `LEANWISP_SYNTAX` is unset, `leanwisp` falls back to running
+`lean --run <build-dir>/native/Format.lean` while that build-time source file
+exists, and otherwise reports how to build `native/` and configure
+`LEANWISP_SYNTAX`.
 
 ## Usage
 
+Run directly without installing via `nix run github:conao3/rust-leanwisp --`, or
+invoke `leanwisp` once installed:
+
 ```sh
-# Format a file, writing only after validation succeeds.
+# Run without installing via Nix.
 nix run github:conao3/rust-leanwisp -- source format-source --file Example.lean --write
 # Check without writing (254 means formatting changes are needed).
-nix run . -- source check-source --file Example.lean
+leanwisp source check-source --file Example.lean
 # Format every .lean file under directories, 4 files at a time.
-nix run . -- source format-source --paths src tests --write --jobs 4
+leanwisp source format-source --paths src tests --write --jobs 4
 # An editor filter: use the buffer's location to resolve imports and configuration.
-nix run . -- --output text source format-source --source file:///dev/stdin --stdin-filename src/Example.lean
+leanwisp --output text source format-source --source file:///dev/stdin --stdin-filename src/Example.lean
 # Choose the target line width (default 100, supported range 20 to 300).
-nix run . -- source format-source --file Example.lean --line-width 80
+leanwisp source format-source --file Example.lean --line-width 80
 ```
 
 Input and output:
@@ -110,8 +126,9 @@ Where both allow alternatives, leanwisp picks one:
 - Comments, string and character literals, identifiers and operator spellings
   (`>=`, `Prop.exists`) are kept as written.
 
-Every result is parsed again: the syntax tree, comment contents and order must
-match the input, and a second pass must produce the same text.
+Every freshly formatted result is parsed again: the syntax tree, comment
+contents and order must match the input, and a second pass must produce the same
+text.
 
 ## Commands leanwisp can't format
 
@@ -176,11 +193,19 @@ parses the text after the first change, and command layouts are reused across
 files when the preceding syntax-changing commands are unchanged. Commands are
 formatted in parallel, and parses whose layout isn't needed skip formatting.
 Comment restoration and the idempotence check align tokens instead of
-reparsing. Results are cached in `$XDG_CACHE_HOME/leanwisp` (default
-`~/.cache/leanwisp`), keyed by the source, the line width, the leanwisp build and
-the artifacts for its direct imports, so an unchanged file need not be parsed
-again. Rebuild importers after changing transitive dependencies, or use
-`--no-cache` to force a fresh parse. `--debug` prints parse and render times.
+reparsing. Results are cached in `$XDG_CACHE_HOME/leanwisp/<version>+<build-id>`
+when `$XDG_CACHE_HOME` is non-empty and absolute (otherwise
+`~/.cache/leanwisp/<version>+<build-id>`). Each cache key hashes the `leanwisp`
+version and build ID, the resolved `LEANWISP_SYNTAX` binary stamp (caching is
+skipped when `LEANWISP_SYNTAX` is a relative path), the target line width, the
+source text, and the artifacts for direct imports, including implicit `Init`
+unless the header specifies `prelude`, across `.olean`, `.olean.private`,
+`.olean.server`, `.ir` and `.ir.sig`. On a cache hit, `leanwisp` verifies the
+entry schema version, input byte length, and SHA-256 digests of the input and
+stored output before reusing the previously validated result, and storing a new
+entry removes stale build-ID subdirectories. Rebuild importers after changing
+transitive dependencies, or pass `--no-cache` to force a fresh parse. `--debug`
+prints parse and render times.
 
 On the 31-file Mathlib sample in [docs/mathlib-evaluation.md](docs/mathlib-evaluation.md)
 (6 CPUs, `check-source --paths`, both measured back to back on the same busy
@@ -197,14 +222,21 @@ CLI inputs are named parameters. `--source` accepts literal text or `file://`
 contents; `--file` reads a UTF-8 file; `--paths` takes a list. JSON output is the
 default: `Changed`, `Source` and `Kept` for 1 input, and `Files` with `Path`,
 `Changed`, `Kept` and `Error` for `--paths`. Global `--output text` emits the
-source (or 1 `status kept path` line per file for `--paths`), and
-`--output table` reports change status. Use `leanwisp help`,
-`leanwisp source help`, and subcommand `--help`.
+formatted source for 1 input, or 1 tab-separated `status\tkept\tpath` line per
+file for `--paths` (`status` is `formatted`, `changed`, `unchanged` or `error`).
+Global `--output table` emits a tab-separated table with header `Changed\tKept`
+for 1 input and `Status\tKept\tPath` for `--paths`. Boolean flags come in
+overridable pairs: `--write` / `--no-write`, `--cache` / `--no-cache` and global
+`--debug` / `--no-debug`. `--line-width` accepts `20..=300`, and `--jobs` is
+clamped to `1..=64`. Use `leanwisp help`, `leanwisp source help`, and subcommand
+`--help`.
 
 Exit codes: 0 success, 252 CLI syntax errors, 254 input/formatting/check errors
 (including files that need formatting under `check-source`). Only `--write`
-writes, and a file changed during formatting isn't overwritten. Symlink inputs
-are rejected.
+writes: it writes to a temporary file in the target's directory, copies
+permissions, syncs, verifies that the file identity and contents did not change
+during formatting, and renames atomically (creating a new inode, so existing hard
+links keep the old file). Symlink inputs are rejected.
 
 ## Implementation
 

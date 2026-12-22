@@ -64,13 +64,13 @@ struct Options {
     write: bool,
     #[arg(long, overrides_with = "write")]
     no_write: bool,
-    /// Target line width (default: `line-width` in leanwisp.toml, otherwise 100).
+    /// Target line width in 20..=300 (default: `line-width` in leanwisp.toml, otherwise 100).
     #[arg(long)]
     line_width: Option<usize>,
     /// Lake project to load imports from (default: found upward from the input).
     #[arg(long)]
     project_dir: Option<PathBuf>,
-    /// Files formatted in parallel with --paths (default: the number of CPUs).
+    /// Files formatted in parallel with --paths, clamped to 1..=64 (default: the number of CPUs).
     #[arg(long)]
     jobs: Option<usize>,
     /// Reuse results for unchanged inputs from the cache directory.

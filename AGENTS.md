@@ -70,6 +70,10 @@ group or line break.
 - `src/cache.rs`: the fields of a cache key and their FNV-1a hash (`fields`,
   `key`). Theorem: the fields determine the build, the adapter, the width, the
   source and every import with its `.olean` stamp (`fields_injective`).
+  `fields_injective` guarantees injectivity of the serialized field sequence
+  before hashing, whereas collision resistance of the 64-bit FNV-1a hash is
+  outside its scope (Rust verifies input length and SHA-256 digests on cache
+  hits).
 
 A theorem counts when it rules out a broken implementation. `audit/` is a Lake
 package that runs [leanassay](https://github.com/conao3/lean-leanassay) on the
@@ -84,12 +88,14 @@ when no input satisfies a theorem's hypotheses. It covers `entry`, `locate`,
 `stabilityVerdict`, `parseBlame`, `importsFields`, `softblockIndent`,
 `blockIndent`, `breakIndent`, `fits`, `needsContext`, `alignAction` and `schedule`:
 155 broken versions, 140 refuted, 11 with the same output on every input tried,
-4 that do not typecheck. A function added to a block gets a theorem and an
+4 that do not typecheck (snapshot figures; the output of `make audit` is
+authoritative). A function added to a block gets a theorem and an
 `#assay` line in the same change. `key` stays outside the audit: the theorems
 about it are those of `fields` and `importsFields`, and `fields_injective` leaves
 the byte count of the width field free (`#assay model.fields` reports the two
-holes). The constants `usageStatus`, `failureStatus`, `minWidth` and `maxWidth` are
-outside it too: a theorem about one of them alone would repeat its value.
+holes). The constants `defaultWidth`, `usageStatus`, `failureStatus`, `minWidth`
+and `maxWidth` are outside it too: a theorem about one of them alone would repeat
+its value.
 
 Two Lean definitions specify code that runs in Rust. `measure` in `src/layout.rs`
 is the width measurement of a document (theorems: `measure_append_assoc`,
@@ -155,7 +161,10 @@ to `da091b2d76c449ecb2894de1e7f9650c5a2edb0f` and treats warnings as errors.
 Only `native/Format.lean` uses `native/leankeel.toml`: loading the parser environment
 requires unsafe declarations and `lcProof`. Neither exception applies to proofs.
 
-- The build script (`build.rs`) generates Rust for every `lean!` block. A block
+- The build script (`build.rs`) generates Rust for every `lean!` block and
+  computes `LEANWISP_BUILD_ID` by hashing `src/**/*.rs`, `native/Format.lean`,
+  `Cargo.lock`, `flake.lock` and `lean-toolchain` so result-cache keys and
+  versioned cache subdirectories automatically invalidate across builds. A block
   whose source changed needs the `leanfran` executable of the dev shell
   (`LEANFRAN_CLI`): it writes the Lean source to `lean/LeanRustGen/`, checks the
   theorems with `lake build` and writes the Rust to `.leanfran/cache/`. Commit
