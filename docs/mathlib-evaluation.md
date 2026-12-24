@@ -36,7 +36,12 @@ separate tree with the default width of 100, compiles the result with the same
 module name and linters, checks that a second pass changes nothing, counts
 changed lines and kept commands, and verifies the original SHA-256 hashes. It
 exits nonzero if any file fails, keeps a command unformatted or gains linter
-warnings.
+warnings. `--expected docs/mathlib-results.json` accepts the commands listed there.
+
+`.github/workflows/mathlib.yml` runs the check weekly, and on demand, with
+Mathlib's published build artifacts for the pinned commit. `lake exe cache get` needs
+the `leantar` of the official Lean toolchain; the dev shell's version can't read the
+archives, so the workflow runs it through elan.
 
 ## Results (Leanwisp `428d9ab`)
 

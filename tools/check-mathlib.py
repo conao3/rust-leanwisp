@@ -19,7 +19,18 @@ parser.add_argument("--output-dir", required=True, type=pathlib.Path)
 parser.add_argument(
     "--lean-path", help="Override inherited LEAN_PATH with built dependency directories"
 )
+parser.add_argument(
+    "--expected",
+    type=pathlib.Path,
+    help="Results whose Kept commands are accepted, such as docs/mathlib-results.json",
+)
 args = parser.parse_args()
+EXPECTED = {
+    result["Path"]: {(kept["Line"], kept["Kept"]) for kept in result["Kept"]}
+    for result in (
+        json.loads(args.expected.read_text())["Results"] if args.expected else []
+    )
+}
 ROOT = args.mathlib_dir.resolve()
 OUT = args.output_dir.resolve()
 if OUT == ROOT or ROOT in OUT.parents:
@@ -237,6 +248,12 @@ print(
     flush=True,
 )
 
+
+def unexpected_kept(result):
+    kept = {(k["Line"], k["Kept"]) for k in result.get("Kept", [])}
+    return kept - EXPECTED.get(result["Path"], set())
+
+
 raise SystemExit(
     0
     if all(
@@ -244,7 +261,7 @@ raise SystemExit(
         and x["Format"]["Code"] == 0
         and x.get("Compile", {}).get("Code") == 0
         and x.get("Idempotent")
-        and not x.get("Kept")
+        and not unexpected_kept(x)
         and len(x.get("LintAfter", [])) <= len(x["LintBefore"])
         and x["OriginalUnchanged"]
         for x in results

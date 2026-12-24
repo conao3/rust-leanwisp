@@ -1,0 +1,46 @@
+name: Mathlib
+on:
+  schedule:
+    - cron: "23 18 * * 6"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mathlib
+env:
+  MATHLIB_COMMIT: 56a005855ea17e0b0958f73ec801ae140b0a1679
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
+      - name: Build leanwisp
+        run: nix build --out-link "$RUNNER_TEMP/leanwisp"
+      - name: Fetch Mathlib and its build artifacts
+        run: |
+          git init --quiet "$RUNNER_TEMP/mathlib"
+          git -C "$RUNNER_TEMP/mathlib" fetch --quiet --depth 1 https://github.com/leanprover-community/mathlib4 "$MATHLIB_COMMIT"
+          git -C "$RUNNER_TEMP/mathlib" checkout --quiet FETCH_HEAD
+          # Mathlib's archives need the leantar of the official toolchain, which elan installs.
+          nix shell --inputs-from . nixpkgs#elan --command env -C "$RUNNER_TEMP/mathlib" lake exe cache get
+      - name: Check the sample
+        run: |
+          nix develop --command env -C "$RUNNER_TEMP/mathlib" \
+            lake env python3 "$GITHUB_WORKSPACE/tools/check-mathlib.py" \
+            --mathlib-dir . \
+            --binary "$RUNNER_TEMP/leanwisp/bin/leanwisp" \
+            --expected "$GITHUB_WORKSPACE/docs/mathlib-results.json" \
+            --output-dir "$RUNNER_TEMP/mathlib-check"
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mathlib-check
+          path: |
+            ${{ runner.temp }}/mathlib-check/manifest.json
+            ${{ runner.temp }}/mathlib-check/results.json
+          if-no-files-found: ignore
+          retention-days: 14

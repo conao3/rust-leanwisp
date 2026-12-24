@@ -284,6 +284,336 @@ leanfran::lean! {
       rw [← hindices] at hindex
       have ⟨file, hfile, heq⟩ := List.mem_map.mp hindex
       exact ⟨file, hsub file hfile, heq⟩
+
+    theorem addToLeast_sum (loads : List Nat) (weight : Nat) (h : loads ≠ []) :
+        (addToLeast loads weight).sum = loads.sum + weight := by
+      unfold addToLeast
+      split
+      next least hleast =>
+        have hmem := List.min?_mem hleast
+        clear hleast h
+        induction loads with
+        | nil => simp at hmem
+        | cons load rest ih =>
+          rw [List.replace_cons]
+          split
+          . rename_i heq
+            simp only [beq_iff_eq] at heq
+            simp only [List.sum_cons]
+            omega
+          . rename_i hne
+            have : least ∈ rest := by
+              rcases List.mem_cons.mp hmem with h | h
+              . simp [h] at hne
+              . exact h
+            simp only [List.sum_cons, ih this]
+            omega
+      next hnone => exact absurd (List.min?_eq_none_iff.mp hnone) h
+
+    theorem addToLeast_length (loads : List Nat) (weight : Nat) :
+        (addToLeast loads weight).length = loads.length := by
+      unfold addToLeast
+      split <;> simp
+
+    theorem foldl_size (group : List File) :
+        ∀ sum, group.foldl (fun sum file => sum + file.size) sum = sum + size group := by
+      unfold size
+      induction group with
+      | nil => simp
+      | cons file rest ih =>
+        intro sum
+        simp only [List.foldl_cons]
+        rw [ih, ih (0 + file.size)]
+        omega
+
+    theorem size_cons (file : File) (group : List File) :
+        size (file :: group) = file.size + size group := by
+      rw [size, List.foldl_cons, foldl_size]
+      omega
+
+    theorem size_append (a b : List File) : size (a ++ b) = size a + size b := by
+      rw [size, List.foldl_append, foldl_size, foldl_size]
+      omega
+
+    theorem size_reverse (group : List File) : size group.reverse = size group := by
+      induction group with
+      | nil => rfl
+      | cons file rest ih =>
+        rw [List.reverse_cons, size_append, ih, size_cons, size_cons]
+        rw [show size [] = 0 from rfl]
+        omega
+
+    def balanced (halves : Halves) (bound : Nat) : Prop :=
+      halves.leftSize = size halves.left ∧ halves.rightSize = size halves.right ∧
+        halves.leftSize ≤ halves.rightSize + bound ∧ halves.rightSize ≤ halves.leftSize + bound
+
+    theorem place_balanced (halves : Halves) (file : File) (bound : Nat) (hfile : file.size ≤ bound)
+        (h : balanced halves bound) : balanced (place halves file) bound := by
+      obtain ⟨hl, hr, hlr, hrl⟩ := h
+      unfold place balanced
+      split
+      . refine ⟨?_, hr, ?_, ?_⟩ <;> simp only [size_cons] <;> omega
+      . refine ⟨hl, ?_, ?_, ?_⟩ <;> simp only [size_cons] <;> omega
+
+    /-- The sizes of the halves differ by at most the largest file. -/
+    theorem halve_balanced (group : List File) (bound : Nat) (h : ∀ file ∈ group, file.size ≤ bound) :
+        size (halve group).1 ≤ size (halve group).2 + bound ∧
+          size (halve group).2 ≤ size (halve group).1 + bound := by
+      have hfold : ∀ (files : List File) (halves : Halves), (∀ file ∈ files, file.size ≤ bound) →
+          balanced halves bound → balanced (files.foldl place halves) bound := by
+        intro files
+        induction files with
+        | nil => intro halves _ h; exact h
+        | cons file rest ih =>
+          intro halves hall h
+          exact ih _ (fun f hf => hall f (List.mem_cons_of_mem _ hf))
+            (place_balanced _ _ _ (hall file (List.mem_cons_self ..)) h)
+      have hsorted : ∀ file ∈ group.mergeSort (fun a b => decide (b.size ≤ a.size)), file.size ≤ bound :=
+        fun file hfile => h file ((List.mergeSort_perm _ _).mem_iff.mp hfile)
+      have := hfold _ ⟨[], 0, [], 0⟩ hsorted
+        ⟨rfl, rfl, Nat.zero_le _, Nat.zero_le _⟩
+      obtain ⟨hl, hr, hlr, hrl⟩ := this
+      unfold halve
+      simp only [size_reverse]
+      omega
+
+    theorem split_length (groups : List (List File)) (index : Nat) (h : index < groups.length) :
+        (split groups index).length = groups.length + 1 := by
+      unfold split
+      rw [List.getElem?_eq_getElem h]
+      simp only [List.length_append, List.length_cons, List.length_nil]
+      unfold swapRemove
+      split
+      . split <;> simp <;> omega
+      next hnone =>
+        rw [List.getLast?_eq_none_iff] at hnone
+        subst hnone
+        simp at h
+
+    /-- The groups that take longest start first. -/
+    theorem order_sorted (groups : List (List File)) :
+        (order groups).Pairwise fun a b => weight b ≤ weight a := by
+      unfold order
+      have hsorted := List.pairwise_mergeSort (le := fun (a b : Nat × List File) => decide (b.1 ≤ a.1))
+        (fun a b c hab hbc => by simp only [decide_eq_true_eq] at *; omega)
+        (fun a b => by simp only [Bool.or_eq_true, decide_eq_true_eq]; omega)
+        (groups.map fun group => (weight group, group))
+      rw [List.pairwise_map]
+      refine hsorted.imp_of_mem ?_
+      intro a b ha hb h
+      have hfst : ∀ p ∈ (groups.map fun group => (weight group, group)).mergeSort
+          (fun a b => decide (b.1 ≤ a.1)), p.1 = weight p.2 := by
+        intro p hp
+        have := (List.mergeSort_perm _ _).mem_iff.mp hp
+        obtain ⟨group, _, rfl⟩ := List.mem_map.mp this
+        rfl
+      simp only [decide_eq_true_eq] at h
+      rw [← hfst a ha, ← hfst b hb]
+      exact h
+
+    theorem heaviestFrom_none (groups : List (List File)) :
+        ∀ index best, heaviestFrom index best groups = none ↔
+          best = none ∧ ∀ group ∈ groups, group.length < 2 := by
+      induction groups with
+      | nil => intro index best; cases best <;> simp [heaviestFrom]
+      | cons group rest ih =>
+        intro index best
+        unfold heaviestFrom
+        split
+        . split
+          . split <;> simp [ih]
+          . rw [ih]
+            simp only [reduceCtorEq, false_and, true_and, false_iff]
+            intro h
+            have := h _ (List.mem_cons_self ..)
+            simp only [List.length_cons] at this
+            omega
+        . rename_i hshort
+          rw [ih]
+          have : group.length < 2 := by
+            match group, hshort with
+            | [], _ => simp
+            | [_], _ => simp
+            | a :: b :: c, h => exact absurd rfl (h a b c)
+          simp [this]
+
+    /-- Every group that can be split is considered. -/
+    theorem heaviest_none_iff (groups : List (List File)) :
+        heaviest groups = none ↔ ∀ group ∈ groups, group.length < 2 := by
+      simp [heaviest, heaviestFrom_none]
+
+    theorem heaviestFrom_long (index : Nat) (best : Option (Nat × Nat)) (group : List File)
+        (rest : List (List File)) (h : 2 ≤ group.length) :
+        heaviestFrom index best (group :: rest) =
+          match best with
+          | some (found, heaviest) =>
+            if heaviest ≤ weight group then heaviestFrom (index + 1) (some (index, weight group)) rest
+            else heaviestFrom (index + 1) (some (found, heaviest)) rest
+          | none => heaviestFrom (index + 1) (some (index, weight group)) rest := by
+      match group, h with
+      | _ :: _ :: _, _ => rfl
+
+    theorem heaviestFrom_some (groups : List (List File)) :
+        ∀ index best found, heaviestFrom index best groups = some found →
+          (∃ load, best = some (found, load) ∧
+              ∀ group ∈ groups, 2 ≤ group.length → weight group ≤ load) ∨
+            ∃ group, index ≤ found ∧ groups[found - index]? = some group ∧ 2 ≤ group.length ∧
+              (∀ other ∈ groups, 2 ≤ other.length → weight other ≤ weight group) ∧
+              ∀ at' load, best = some (at', load) → load ≤ weight group := by
+      induction groups with
+      | nil =>
+        intro index best found h
+        cases best with
+        | none => simp [heaviestFrom] at h
+        | some pair =>
+          simp only [heaviestFrom, Option.map_some, Option.some.injEq] at h
+          exact Or.inl ⟨pair.2, by rw [← h], by simp⟩
+      | cons group rest ih =>
+        intro index best found h
+        have next : ∀ {other : List File → Prop}, (∃ g, index + 1 ≤ found ∧ rest[found - (index + 1)]? = some g ∧ other g) →
+            ∃ g, index ≤ found ∧ (group :: rest)[found - index]? = some g ∧ other g := by
+          rintro other ⟨g, hle, hget, hg⟩
+          refine ⟨g, by omega, ?_, hg⟩
+          rw [show found - index = (found - (index + 1)) + 1 by omega, List.getElem?_cons_succ]
+          exact hget
+        by_cases hlong : 2 ≤ group.length
+        . rw [heaviestFrom_long index best group rest hlong] at h
+          have take : heaviestFrom (index + 1) (some (index, weight group)) rest = some found →
+              (∀ at' load, best = some (at', load) → load ≤ weight group) →
+              ∃ g, index ≤ found ∧ (group :: rest)[found - index]? = some g ∧ 2 ≤ g.length ∧
+                (∀ other ∈ group :: rest, 2 ≤ other.length → weight other ≤ weight g) ∧
+                ∀ at' load, best = some (at', load) → load ≤ weight g := by
+            intro h hbest
+            rcases ih _ _ _ h with ⟨load, heq, hall⟩ | hex
+            . cases heq
+              refine ⟨group, Nat.le_refl _, by simp, hlong, ?_, hbest⟩
+              intro other hother hlen
+              rcases List.mem_cons.mp hother with rfl | hother
+              . exact Nat.le_refl _
+              . exact hall other hother hlen
+            . refine next ?_
+              obtain ⟨g, hle, hget, hlen, hall, hload⟩ := hex
+              have hg := hload _ _ rfl
+              refine ⟨g, hle, hget, hlen, ?_, fun a l hl => Nat.le_trans (hbest a l hl) hg⟩
+              intro other hother hlen
+              rcases List.mem_cons.mp hother with rfl | hother
+              . exact hg
+              . exact hall other hother hlen
+          split at h
+          next at' heaviest =>
+            split at h
+            next hle => exact Or.inr (take h fun a l hl => by cases hl; exact hle)
+            next hgt =>
+              rcases ih _ _ _ h with ⟨load, heq, hall⟩ | hex
+              . cases heq
+                refine Or.inl ⟨_, rfl, ?_⟩
+                intro other hother hlen
+                rcases List.mem_cons.mp hother with rfl | hother
+                . omega
+                . exact hall other hother hlen
+              . refine Or.inr (next ?_)
+                obtain ⟨g, hle, hget, hlen, hall, hload⟩ := hex
+                have hg := hload _ _ rfl
+                refine ⟨g, hle, hget, hlen, ?_, hload⟩
+                intro other hother hlen
+                rcases List.mem_cons.mp hother with rfl | hother
+                . omega
+                . exact hall other hother hlen
+          next => exact Or.inr (take h fun a l hl => by cases hl)
+        . have hstep : heaviestFrom index best (group :: rest) = heaviestFrom (index + 1) best rest := by
+            match group, hlong with
+            | [], _ => rfl
+            | [_], _ => rfl
+            | _ :: _ :: _, h => simp at h
+          rw [hstep] at h
+          rcases ih _ _ _ h with ⟨load, heq, hall⟩ | hex
+          . refine Or.inl ⟨load, heq, ?_⟩
+            intro other hother hlen
+            rcases List.mem_cons.mp hother with rfl | hother
+            . exact absurd hlen hlong
+            . exact hall other hother hlen
+          . refine Or.inr (next ?_)
+            obtain ⟨g, hle, hget, hlen, hall, hload⟩ := hex
+            refine ⟨g, hle, hget, hlen, ?_, hload⟩
+            intro other hother hlen
+            rcases List.mem_cons.mp hother with rfl | hother
+            . exact absurd hlen hlong
+            . exact hall other hother hlen
+
+    /-- The group that is split has several files and the largest weight among such groups. -/
+    theorem heaviest_max (groups : List (List File)) (index : Nat)
+        (h : heaviest groups = some index) :
+        ∃ group, groups[index]? = some group ∧ 2 ≤ group.length ∧
+          ∀ other ∈ groups, 2 ≤ other.length → weight other ≤ weight group := by
+      rcases heaviestFrom_some groups 0 none index h with ⟨_, h, _⟩ | ⟨group, _, hget, hlen, hall, _⟩
+      . cases h
+      . exact ⟨group, by simpa using hget, hlen, hall⟩
+
+    /-- Groups that are already in order keep it, also among equal weights. -/
+    theorem order_of_sorted (groups : List (List File))
+        (h : groups.Pairwise fun a b => weight b ≤ weight a) : order groups = groups := by
+      unfold order
+      rw [List.mergeSort_of_pairwise]
+      . simp [List.map_map, Function.comp_def]
+      . rw [List.pairwise_map]
+        exact h.imp fun h => by simpa using h
+
+    theorem refine_done (jobs fuel : Nat) (groups : List (List File))
+        (h : ∀ group ∈ groups, group.length < 2) : refine jobs fuel groups = groups := by
+      cases fuel with
+      | zero => rfl
+      | succ fuel => simp only [refine, (heaviest_none_iff groups).mpr h]
+
+    /-- A split that does not lengthen the run is taken. -/
+    theorem refine_split (jobs fuel index : Nat) (groups : List (List File))
+        (hindex : heaviest groups = some index)
+        (h : makespan jobs (split groups index) ≤ makespan jobs groups) :
+        refine jobs (fuel + 1) groups = refine jobs fuel (split groups index) := by
+      simp only [refine, hindex]
+      rw [ite_eq_right (Nat.not_lt.mpr h)]
+
+    theorem place_tie (halves : Halves) (file : File) (h : halves.leftSize = halves.rightSize) :
+        (place halves file).left = file :: halves.left := by
+      simp [place, h]
+
+    theorem foldl_place_sublist (files : List File) :
+        ∀ halves, ∃ left right, left.Sublist files ∧ right.Sublist files ∧
+          (files.foldl place halves).left.reverse = halves.left.reverse ++ left ∧
+          (files.foldl place halves).right.reverse = halves.right.reverse ++ right := by
+      induction files with
+      | nil => intro halves; exact ⟨[], [], by simp⟩
+      | cons file rest ih =>
+        intro halves
+        obtain ⟨left, right, hl, hr, hleft, hright⟩ := ih (place halves file)
+        simp only [List.foldl_cons, hleft, hright]
+        unfold place
+        split
+        . exact ⟨file :: left, right, hl.cons_cons file, hr.cons file, by simp⟩
+        . exact ⟨left, file :: right, hl.cons file, hr.cons_cons file, by simp⟩
+
+    /-- The halves of a group in decreasing size keep its order, also among equal sizes. -/
+    theorem halve_sublist (group : List File) (h : group.Pairwise fun a b => b.size ≤ a.size) :
+        (halve group).1.Sublist group ∧ (halve group).2.Sublist group := by
+      have hsorted : (group.mergeSort fun a b => decide (b.size ≤ a.size)) = group :=
+        List.mergeSort_of_pairwise (h.imp fun h => by simpa using h)
+      obtain ⟨left, right, hl, hr, hleft, hright⟩ := foldl_place_sublist group ⟨[], 0, [], 0⟩
+      simp only [halve, hsorted, hleft, hright, List.reverse_nil, List.nil_append]
+      exact ⟨hl, hr⟩
+
+    theorem halve_single (file : File) : halve [file] = ([file], []) := by
+      simp [halve, place]
+
+    /-- The halves are added after the other groups. -/
+    theorem split_halves (groups : List (List File)) (index : Nat) (group : List File)
+        (h : groups[index]? = some group) :
+        [(halve group).1, (halve group).2] <:+ split groups index := by
+      simp only [split, h]
+      exact List.suffix_append _ _
+
+    theorem weight_cons (file : File) (group : List File) :
+        weight (file :: group) = file.size + weight group := by
+      simp only [weight, size_cons]
+      omega
     "#
 }
 

@@ -13,13 +13,15 @@
 </p>
 
 <p align="center">
-  <a href="#installation">Installation</a> |
   <a href="#usage">Usage</a> |
+  <a href="#installation">Installation</a> |
   <a href="#layout">Layout</a> |
   <a href="#commands-leanwisp-cant-format">Fallbacks</a> |
   <a href="#projects-and-configuration">Configuration</a> |
+  <a href="#security">Security</a> |
   <a href="#speed">Speed</a> |
   <a href="#cli">CLI</a> |
+  <a href="#library">Library</a> |
   <a href="#implementation">Implementation</a> |
   <a href="#development">Development</a> |
   <a href="docs/mathlib-evaluation.md">Mathlib evaluation</a>
@@ -27,17 +29,62 @@
 
 # leanwisp
 
-leanwisp is a Lean 4 source formatter with a Rust layout engine. It normalizes
-spacing, indentation and line wrapping into 1 canonical layout. It supports Lean
-4.35.0, standard library and Lake dependency imports (Mathlib included), and local
-notation, macro and elab declarations.
+Lean 4 code written by different people, editors and tools differs in spacing,
+indentation and line breaks, and those differences end up in reviews. leanwisp
+formats Lean 4 source into 1 canonical layout, and accepts a result only after
+Lean's own parser has read the same syntax tree and comments from it.
+
+```sh
+nix run github:conao3/rust-leanwisp -- source format-source --file Example.lean --write
+```
+
+Before:
+
+```lean
+def double(n:Nat):Nat:=n+n
+theorem double_eq (n:Nat):double n=n+n:=by
+     unfold double
+     rfl
+```
+
+After:
+
+```lean
+def double (n : Nat) : Nat := n + n
+theorem double_eq (n : Nat) : double n = n + n := by
+  unfold double
+  rfl
+```
+
+It supports Lean 4.35.0, standard library and Lake dependency imports (Mathlib
+included), and local notation, macro and elab declarations.
 
 The name pairs `Lean` with `wisp`, a small guiding light (a sibling of [Leansail](https://github.com/conao3/rust-leansail), [Leankeel](https://github.com/conao3/rust-leankeel) and [Leanwake](https://github.com/conao3/rust-leanwake)), keeping source formatting quiet and unobtrusive.
+
+## Usage
+
+```sh
+# Check without writing (254 means formatting changes are needed).
+leanwisp source check-source --file Example.lean
+# Show the changes as a unified diff.
+leanwisp --output text source check-source --paths src --diff
+# Format every .lean file under directories, 4 files at a time.
+leanwisp source format-source --paths src tests --write --jobs 4
+# An editor filter: use the buffer's location to resolve imports and configuration.
+leanwisp --output text source format-source --stdin --stdin-filename src/Example.lean
+# Choose the target line width (default 100, supported range 20 to 300).
+leanwisp source format-source --file Example.lean --line-width 80
+# Delete the cached results.
+leanwisp cache clear
+```
+
+leanwisp runs code of the project it formats. Read [Security](#security) before
+using it on sources you don't trust.
 
 ## Installation
 
 The Nix package bundles the compiled native Lean adapter and the Lean 4.35.0
-toolchain, and configures `LEANWISP_SYNTAX` automatically:
+toolchain:
 
 ```sh
 nix profile install github:conao3/rust-leanwisp
@@ -51,51 +98,23 @@ cargo install leanwisp
 
 When installed with Cargo, build the native Lean adapter from a matching checkout
 (or the unpacked crate source, which includes `native/`) with Lean and Lake 4.35.0
-on your `PATH`, and point `LEANWISP_SYNTAX` to the compiled executable as an
-absolute path:
+on your `PATH`, and put the executable `leanwisp-syntax` on your `PATH`:
 
 ```sh
 lake -d native build
-export LEANWISP_SYNTAX="$PWD/native/.lake/build/bin/leanwisp-syntax"
+install -m 755 native/.lake/build/bin/leanwisp-syntax ~/.cargo/bin/
 ```
 
-If `LEANWISP_SYNTAX` is unset, `leanwisp` falls back to running
-`lean --run <build-dir>/native/Format.lean` while that build-time source file
-exists, and otherwise reports how to build `native/` and configure
-`LEANWISP_SYNTAX`.
+leanwisp uses the first adapter it finds:
 
-## Usage
+1. the executable named by `LEANWISP_SYNTAX`; a path is relative to the current
+   directory, and a bare name is looked up on `PATH`
+2. `leanwisp-syntax` in an absolute directory on `PATH`
+3. `../libexec/leanwisp-syntax` next to the `leanwisp` executable
 
-Run directly without installing via `nix run github:conao3/rust-leanwisp --`, or
-invoke `leanwisp` once installed:
-
-```sh
-# Run without installing via Nix.
-nix run github:conao3/rust-leanwisp -- source format-source --file Example.lean --write
-# Check without writing (254 means formatting changes are needed).
-leanwisp source check-source --file Example.lean
-# Format every .lean file under directories, 4 files at a time.
-leanwisp source format-source --paths src tests --write --jobs 4
-# An editor filter: use the buffer's location to resolve imports and configuration.
-leanwisp --output text source format-source --source file:///dev/stdin --stdin-filename src/Example.lean
-# Choose the target line width (default 100, supported range 20 to 300).
-leanwisp source format-source --file Example.lean --line-width 80
-```
-
-Input and output:
-
-```lean
--- Input
-def double(n:Nat):Nat:=n+n
-theorem double_eq (n:Nat):double n=n+n:=by
-     unfold double
-     rfl
--- Output
-def double (n : Nat) : Nat := n + n
-theorem double_eq (n : Nat) : double n = n + n := by
-  unfold double
-  rfl
-```
+If `LEANWISP_SYNTAX` names a missing file, or no adapter is found, leanwisp stops
+with an error. Debug builds of leanwisp also run `native/Format.lean` of their own
+checkout with `lean --run`.
 
 ## Layout
 
@@ -157,26 +176,72 @@ text.
 Lake projects are discovered upward from the input path: `--file`, an input
 selected by `--paths`, or a `file://PATH` passed to `--source`. For stdin and
 literal source, discovery starts in the current directory by default. Pass
-`--stdin-filename PATH` with `--source file:///dev/stdin` to use the buffer's
+`--stdin-filename PATH` with `--stdin` to use the buffer's
 directory instead, even if the file or its directory does not exist yet. The
 filename is used only for discovery and diagnostics; it is never read or
 written. `--project-dir PATH` selects the Lake project explicitly. Build its imported modules
 first with `lake build`; leanwisp runs its syntax adapter in `lake env` so local
-and dependency modules, including Mathlib, use the project's search path. The
-project's Lean version must match 4.35.0.
+and dependency modules, including Mathlib, use the project's search path.
 
-A `leanwisp.toml` found upward from the input sets the project's line width;
-`--line-width` overrides it:
+Each leanwisp release supports 1 Lean version, `v4.35.0`. If the nearest
+`lean-toolchain` at or above the input's Lake project pins another version, leanwisp
+stops with an error before it starts Lean. An input outside a Lake project isn't
+checked. Names that don't say a version, such as
+`stable` or a linked toolchain, are accepted. Setting `LEAN_SYSROOT` selects the
+toolchain explicitly and skips the check.
+
+A `leanwisp.toml` found upward from the input configures the project. The nearest
+file applies alone, a command-line option overrides it, and an unknown key is an
+error:
 
 ```toml
-line-width = 100
+line-width = 100       # 20 to 300
+timeout = 120          # seconds, 1 to 3600
+cache = true           # false disables the result cache
+jobs = 8               # files formatted in parallel, 1 to 64
+exclude = ["vendor", "src/Generated.lean"]
 ```
+
+`exclude` lists files and directories relative to `leanwisp.toml`, without `..`
+or wildcards. The directories searched by `--paths` skip them; a path named on the
+command line is formatted even if it is excluded. `jobs` is read from the
+`leanwisp.toml` found upward from the current directory, since it applies to the
+whole run.
+
+`timeout` (`--timeout`) limits each response of the Lean process, including the
+start of the process and the loading of imports for the first one. A syntax
+extension that doesn't terminate then ends in an error for its file instead of
+blocking an editor, the process and its children are killed, and the input isn't
+written.
 
 `--paths` takes files and directories. Directories are searched for `.lean`
 files, skipping names starting with `.` (such as `.lake`), symlinks and special
 files. Explicit symlink and special-file inputs are rejected. Overlapping paths
 are processed once, under their first spelling. Files are formatted in parallel,
-1 per CPU unless `--jobs N` is given.
+1 per CPU unless `--jobs N` or `jobs` is given. `--progress` reports each finished
+file on standard error. `--fail-fast` starts no further file after one that makes
+the run fail: an error, or under `check-source` a file that needs formatting. Files
+already being formatted are finished, and the rest are counted as skipped.
+
+## Security
+
+Formatting a file requires the same trust as building it with `lake build`.
+leanwisp runs these with your permissions:
+
+- `lake env` in the project, which evaluates `lakefile.lean`
+- the `initialize` blocks of every imported module, since Lean's parser
+  extensions are loaded with `enableInitializersExecution`
+- the elaboration of commands in the file that change the parser or the scope,
+  such as `syntax`, `macro` and `elab`, and the extensions they define
+
+`#eval` commands and ordinary declarations aren't elaborated. leanwisp has no mode
+that skips the extensions: without them, Lean can't parse a file that uses
+imported notation. Format untrusted sources, such as the pull requests of a public
+repository, in a sandbox or a CI job without secrets and with read-only
+permissions.
+
+The adapter is an executable. leanwisp never takes its location from the project:
+`leanwisp.toml` can't set it, and relative entries of `PATH` are skipped.
 
 ## Speed
 
@@ -196,16 +261,18 @@ Comment restoration and the idempotence check align tokens instead of
 reparsing. Results are cached in `$XDG_CACHE_HOME/leanwisp/<version>+<build-id>`
 when `$XDG_CACHE_HOME` is non-empty and absolute (otherwise
 `~/.cache/leanwisp/<version>+<build-id>`). Each cache key hashes the `leanwisp`
-version and build ID, the resolved `LEANWISP_SYNTAX` binary stamp (caching is
-skipped when `LEANWISP_SYNTAX` is a relative path), the target line width, the
+version and build ID, the path, size and modification time of the resolved
+adapter, the target line width, the
 source text, and the artifacts for direct imports, including implicit `Init`
 unless the header specifies `prelude`, across `.olean`, `.olean.private`,
 `.olean.server`, `.ir` and `.ir.sig`. On a cache hit, `leanwisp` verifies the
 entry schema version, input byte length, and SHA-256 digests of the input and
 stored output before reusing the previously validated result, and storing a new
-entry removes stale build-ID subdirectories. Rebuild importers after changing
-transitive dependencies, or pass `--no-cache` to force a fresh parse. `--debug`
-prints parse and render times.
+entry removes stale build-ID subdirectories. `--cache-dir DIR` stores the results
+in `DIR` instead, and `leanwisp cache clear` deletes the cached results of every
+version; both leave files that leanwisp didn't create alone. Rebuild importers
+after changing transitive dependencies, or pass `--no-cache` to force a fresh
+parse. `--debug` prints parse and render times.
 
 On the 31-file Mathlib sample in [docs/mathlib-evaluation.md](docs/mathlib-evaluation.md)
 (6 CPUs, `check-source --paths`, both measured back to back on the same busy
@@ -219,24 +286,54 @@ machine):
 ## CLI
 
 CLI inputs are named parameters. `--source` accepts literal text or `file://`
-contents; `--file` reads a UTF-8 file; `--paths` takes a list. JSON output is the
-default: `Changed`, `Source` and `Kept` for 1 input, and `Files` with `Path`,
-`Changed`, `Kept` and `Error` for `--paths`. Global `--output text` emits the
+contents; `--stdin` is short for `--source file:///dev/stdin`; `--file` reads a
+UTF-8 file; `--paths` takes a list. JSON output is the default: `Changed`, `Source`
+and `Kept` for 1 input, and `Files` with `Path`, `Changed`, `Kept` and `Error` and
+the number of `Skipped` files for `--paths`. Global `--output text` emits the
 formatted source for 1 input, or 1 tab-separated `status\tkept\tpath` line per
 file for `--paths` (`status` is `formatted`, `changed`, `unchanged` or `error`).
 Global `--output table` emits a tab-separated table with header `Changed\tKept`
-for 1 input and `Status\tKept\tPath` for `--paths`. Boolean flags come in
-overridable pairs: `--write` / `--no-write`, `--cache` / `--no-cache` and global
-`--debug` / `--no-debug`. `--line-width` accepts `20..=300`, and `--jobs` is
-clamped to `1..=64`. Use `leanwisp help`, `leanwisp source help`, and subcommand
-`--help`.
+for 1 input and `Status\tKept\tPath` for `--paths`. `--diff` adds a unified diff as
+`Diff` to JSON output and replaces text output with the diffs; it can't be used
+with `--output table`. `cache clear` reports the cache `Path` and the `Removed`
+entries.
 
-Exit codes: 0 success, 252 CLI syntax errors, 254 input/formatting/check errors
-(including files that need formatting under `check-source`). Only `--write`
-writes: it writes to a temporary file in the target's directory, copies
-permissions, syncs, verifies that the file identity and contents did not change
-during formatting, and renames atomically (creating a new inode, so existing hard
-links keep the old file). Symlink inputs are rejected.
+Only `format-source` has `--write`. Boolean flags come in overridable pairs:
+`--write` / `--no-write`, `--diff` / `--no-diff`, `--fail-fast` /
+`--no-fail-fast`, `--progress` / `--no-progress`, `--cache` / `--no-cache` and
+global `--debug` / `--no-debug`. `--line-width` accepts `20..=300`, `--timeout`
+accepts `1..=3600`, and `--jobs` is clamped to `1..=64`. `help` and `--help` work at
+every level: `leanwisp help`, `leanwisp source help`,
+`leanwisp source format-source help`.
+
+Exit codes: 0 success, 252 usage errors (unknown options and options that can't be
+combined, such as `--write` with `--source`), 254 input/formatting/check errors
+(including values out of range and files that need formatting under
+`check-source`). Only `--write` writes: it writes to a temporary file in the
+target's directory, copies permissions, syncs, verifies that the file identity and
+contents did not change during formatting, and renames atomically (creating a new
+inode, so existing hard links keep the old file). Symlink inputs are rejected.
+
+## Library
+
+The crate also exposes the formatter. A `Formatter` keeps the Lean process of each
+project between calls:
+
+```rust
+let mut formatter = leanwisp::Formatter::new()?;
+let options = leanwisp::Options { width: 80, ..Default::default() };
+let formatted = formatter.format("def x:Nat:=3\n", &options)?;
+for kept in &formatted.kept {
+    eprintln!("line {}: {:?}: {}", kept.line, kept.mode, kept.reason);
+}
+```
+
+`Options` holds the line width, the Lake project and the response time limit.
+Commands without a canonical layout are listed in `kept` and aren't an error.
+`Error` tells a rejected source (`Source`) from a time limit (`Timeout`), another
+Lean version (`Toolchain`), a missing adapter (`AdapterNotFound`,
+`AdapterMissing`) and a failed validation (`Validation`). Modules that are hidden
+from the documentation aren't a stable interface.
 
 ## Implementation
 
@@ -245,8 +342,8 @@ rendering and file handling. The rules that decide a result are Lean definitions
 with proved properties, generated into Rust with
 [leanfran](https://github.com/conao3/lean-leanfran): which validation failures
 send a command to which fallback, the width and indentation rules, the assignment
-of `--paths` files to workers, the cache key, and the limits and exit statuses of
-the command line. AGENTS.md lists the definitions, their theorems and the
+of `--paths` files to workers, the cache key, the accepted Lean versions, and the
+limits, precedence and exit statuses of the command line. AGENTS.md lists the definitions, their theorems and the
 measured reasons for the code that stays in Rust. A bundled, natively compiled
 Lean adapter (`native/Format.lean`) uses the real parser and formatter extensions
 to produce syntax fingerprints, comment trivia, token ranges and a formatting
@@ -259,12 +356,12 @@ Limitations: syntax extensions need a corresponding Lean formatter, otherwise th
 command keeps its source text. A syntax tree comparison doesn't prove
 elaborated theorem equivalence for macros that inspect source positions. Line
 endings outside literals/comments are normalized to LF. Windows isn't
-supported; Linux is tested, and the Nix flake also declares aarch64-darwin.
+supported; CI tests x86_64 Linux and Apple silicon macOS.
 
 ## Development
 
-CI runs `make check`. After Lake builds the proofs with `--wfail`,
-[Leankeel](https://github.com/conao3/rust-leankeel) checks `lean/LeanRustGen` and `tests/fixtures`
+CI runs `make check` and `nix build` on Linux and macOS. After Lake builds the proofs with `--wfail`,
+[Leankeel](https://github.com/conao3/rust-leankeel) checks the generated proofs and `tests/fixtures`
 using [leankeel.toml](leankeel.toml). It rejects `sorry`, custom axioms, dependencies on
 nonstandard axioms, unsafe declarations, external declarations and `implemented_by`.
 
@@ -280,9 +377,10 @@ nix run . -- --version
 ```
 
 Enable the optional pre-commit hook with `git config core.hooksPath .githooks`.
-`lean/` and `.leanfran/cache/` are generated from the `lean!` blocks under `src/`;
-the dev shell regenerates them on `cargo build`, and `make check` fails when the
-committed files differ. `audit/` runs
+`.leanfran/rust/cache/` and `leanfran.manifest.json` are generated from the `lean!`
+blocks under `src/`: run `make generate` in the dev shell after changing a block.
+`cargo build` then needs no Lean, and stops when a block is out of date. `make
+check` fails when the committed files differ. `audit/` runs
 [leanassay](https://github.com/conao3/lean-leanassay) on the generated functions:
 `make audit` fails when a broken version of one of them satisfies every theorem
 about it. Run it after changing one of these functions or its theorems.
@@ -295,7 +393,8 @@ source.
 Mathlib compatibility is tracked with a read-only, repeatable sample check in
 [docs/mathlib-evaluation.md](docs/mathlib-evaluation.md). It records compilation,
 idempotence, Mathlib's style linter warnings before and after formatting, changed
-lines, kept commands and source hashes. The check also records formatting time;
+lines, kept commands and source hashes. A weekly CI job repeats it. The check also
+records formatting time;
 on the sample, formatting takes less time than compiling.
 `tools/check-mathlib.py --help` describes the check inputs.
 

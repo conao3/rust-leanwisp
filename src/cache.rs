@@ -96,6 +96,10 @@ leanfran::lean! {
           · exact absurd h.2.symm (importsFields_head others _ _)
           · rw [h.1, h.2.1, ih others h.2.2]
 
+    /-- Eight bytes are hashed of the width, which holds every width below `2 ^ 64`. -/
+    theorem fields_width (version adapter source : String) (width : Nat) (imports : List Import) :
+        (fields version adapter width source imports)[2]? = some (.number width 8) := rfl
+
     /-- The hashed fields determine every input of the key. -/
     theorem fields_injective (version adapter source version' adapter' source' : String)
         (width width' : Nat) (imports imports' : List Import)

@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use leanwisp::policy::{self, Entry, Location, Outcome, Status};
+use leanwisp::internal::policy::{self, Entry, Location, Outcome, Status};
+use leanwisp::internal::{cache, schedule};
+use leanwisp::{Formatted, Formatter, Kept, KeptMode, SyntaxAdapter};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -22,22 +24,36 @@ struct Cli {
     debug: bool,
     #[arg(long, global = true, overrides_with = "debug")]
     no_debug: bool,
+    /// Cache directory (default: `leanwisp` in $XDG_CACHE_HOME or ~/.cache).
+    #[arg(long, global = true)]
+    cache_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Format or check Lean sources.
     Source {
         #[command(subcommand)]
         command: Source,
+    },
+    /// Manage the cached results.
+    Cache {
+        #[command(subcommand)]
+        command: Cache,
     },
 }
 #[derive(Subcommand)]
 enum Source {
     /// Format one input, or every `.lean` file under --paths.
-    FormatSource(Options),
+    FormatSource(FormatOptions),
     /// Report whether formatting would change the input (exit 254 if so).
     CheckSource(Options),
+}
+#[derive(Subcommand)]
+enum Cache {
+    /// Delete the cached results of every leanwisp version.
+    Clear,
 }
 #[derive(clap::Args)]
 #[group(required = true, multiple = false)]
@@ -48,49 +64,161 @@ struct Input {
     /// Literal source text, or `file://PATH` (`file:///dev/stdin` reads stdin).
     #[arg(long)]
     source: Option<String>,
+    /// Read stdin, like `--source file:///dev/stdin`.
+    #[arg(long)]
+    stdin: bool,
     /// Files and directories; directories are searched for `.lean` files.
     #[arg(long, num_args = 1..)]
     paths: Option<Vec<PathBuf>>,
+}
+#[derive(clap::Args)]
+struct FormatOptions {
+    #[command(flatten)]
+    options: Options,
+    /// Write changes back to --file or --paths.
+    #[arg(long, overrides_with = "no_write")]
+    write: bool,
+    #[arg(long, overrides_with = "write")]
+    no_write: bool,
 }
 #[derive(clap::Args)]
 struct Options {
     #[command(flatten)]
     input: Input,
     /// Discover configuration and imports for stdin as if editing this filename.
-    #[arg(long, requires = "source")]
+    #[arg(long)]
     stdin_filename: Option<PathBuf>,
-    /// Write changes back to --file or --paths.
-    #[arg(long, overrides_with = "no_write")]
-    write: bool,
-    #[arg(long, overrides_with = "write")]
-    no_write: bool,
+    /// Report a unified diff of the changes instead of the formatted text.
+    #[arg(long, overrides_with = "no_diff")]
+    diff: bool,
+    #[arg(long, overrides_with = "diff")]
+    no_diff: bool,
     /// Target line width in 20..=300 (default: `line-width` in leanwisp.toml, otherwise 100).
     #[arg(long)]
     line_width: Option<usize>,
     /// Lake project to load imports from (default: found upward from the input).
     #[arg(long)]
     project_dir: Option<PathBuf>,
-    /// Files formatted in parallel with --paths, clamped to 1..=64 (default: the number of CPUs).
+    /// Seconds to wait for each response of the Lean parser, in 1..=3600
+    /// (default: `timeout` in leanwisp.toml, otherwise 120).
+    #[arg(long)]
+    timeout: Option<usize>,
+    /// Files formatted in parallel with --paths, clamped to 1..=64
+    /// (default: `jobs` in leanwisp.toml, otherwise the number of CPUs).
     #[arg(long)]
     jobs: Option<usize>,
-    /// Reuse results for unchanged inputs from the cache directory.
+    /// With --paths, start no further file after one that makes the run fail.
+    #[arg(long, overrides_with = "no_fail_fast")]
+    fail_fast: bool,
+    #[arg(long, overrides_with = "fail_fast")]
+    no_fail_fast: bool,
+    /// With --paths, report each finished file on stderr.
+    #[arg(long, overrides_with = "no_progress")]
+    progress: bool,
+    #[arg(long, overrides_with = "progress")]
+    no_progress: bool,
+    /// Reuse results for unchanged inputs from the cache directory
+    /// (default: `cache` in leanwisp.toml, otherwise on).
     #[arg(long, overrides_with = "no_cache")]
     cache: bool,
     #[arg(long, overrides_with = "cache")]
     no_cache: bool,
 }
 
-#[derive(Deserialize)]
+/// An error that ends the run, by the exit status it leads to.
+enum Failure {
+    /// Options that cannot be combined.
+    Usage(String),
+    Failed(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure::Failed(message)
+    }
+}
+
+/// What every input of a run shares.
+struct Run {
+    opts: Options,
+    check: bool,
+    write: bool,
+    debug: bool,
+    syntax: SyntaxAdapter,
+    cache_root: Option<PathBuf>,
+}
+
+impl Run {
+    fn formatter(&self) -> Formatter {
+        Formatter::with_adapter(self.syntax.clone()).debug(self.debug)
+    }
+}
+
+const CONFIG_FILE: &str = "leanwisp.toml";
+
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct Config {
     line_width: Option<usize>,
+    timeout: Option<usize>,
+    jobs: Option<usize>,
+    cache: Option<bool>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+impl Config {
+    /// Read the nearest `leanwisp.toml` at or above `start`, with its directory.
+    fn find(start: &Path) -> Result<Option<(PathBuf, Config)>, String> {
+        let Some(dir) = find_upward(start, &[CONFIG_FILE]) else {
+            return Ok(None);
+        };
+        let path = dir.join(CONFIG_FILE);
+        let config = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| toml::from_str::<Config>(&text).map_err(|e| e.to_string()))
+            .and_then(|config| {
+                config.line_width.map(validate_width).transpose()?;
+                config.timeout.map(validate_timeout).transpose()?;
+                config.excluded()?;
+                Ok(config)
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Some((dir, config)))
+    }
+
+    /// The components of each `exclude` path, relative to the configuration file.
+    fn excluded(&self) -> Result<Vec<Vec<String>>, String> {
+        self.exclude
+            .iter()
+            .map(|pattern| {
+                let parts = components(Path::new(pattern)).filter(|parts| !parts.is_empty());
+                parts.ok_or_else(|| {
+                    format!("exclude: {pattern:?} is not a path below the configuration file")
+                })
+            })
+            .collect()
+    }
+}
+
+/// The components of a relative path without `..`.
+fn components(path: &Path) -> Option<Vec<String>> {
+    use std::path::Component;
+    path.components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 struct Report {
     path: Option<PathBuf>,
     changed: bool,
     source: String,
-    kept: Vec<leanwisp::Kept>,
+    diff: Option<String>,
+    kept: Vec<Kept>,
     error: Option<String>,
 }
 
@@ -105,48 +233,45 @@ fn find_upward(start: &Path, names: &[&str]) -> Option<PathBuf> {
 
 fn validate_width(width: usize) -> Result<usize, String> {
     if !policy::valid_width(width) {
-        return Err(format!(
-            "line width must be between {} and {}",
-            policy::min_width(),
-            policy::max_width()
-        ));
+        return Err(leanwisp::Error::InvalidWidth(width).to_string());
     }
     Ok(width)
 }
 
-fn resolve_project(explicit: Option<&Path>, path: Option<&Path>) -> Option<PathBuf> {
-    let start = path
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    explicit
-        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()))
-        .or_else(|| find_upward(start, &["lakefile.toml", "lakefile.lean"]))
+fn validate_timeout(seconds: usize) -> Result<usize, String> {
+    if !policy::valid_timeout(seconds) {
+        return Err(format!(
+            "timeout must be between {} and {} seconds",
+            policy::min_timeout(),
+            policy::max_timeout()
+        ));
+    }
+    Ok(seconds)
 }
 
-fn line_width(opts: &Options, start: &Path) -> Result<usize, String> {
-    if let Some(flag) = opts.line_width {
-        validate_width(flag)?;
-    }
-    let located = match opts.line_width {
-        Some(_) => None,
-        None => find_upward(start, &["leanwisp.toml"]),
-    };
-    let configured = match located {
-        Some(dir) => {
-            let path = dir.join("leanwisp.toml");
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let config: Config =
-                toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            if let Some(width) = config.line_width {
-                validate_width(width).map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-            config.line_width
-        }
-        None => None,
-    };
-    Ok(policy::line_width(opts.line_width, configured))
+fn parent_dir(path: Option<&Path>) -> &Path {
+    path.and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn resolve_project(explicit: Option<&Path>, path: Option<&Path>) -> Option<PathBuf> {
+    explicit
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()))
+        .or_else(|| find_upward(parent_dir(path), &["lakefile.toml", "lakefile.lean"]))
+}
+
+/// The value of a pair of flags such as `--cache` and `--no-cache`.
+fn flag(on: bool, off: bool) -> Option<bool> {
+    (on || off).then_some(on)
+}
+
+fn unified_diff(path: Option<&Path>, before: &str, after: &str) -> String {
+    let name = path.map_or("<input>".into(), |p| p.display().to_string());
+    similar::TextDiff::from_lines(before, after)
+        .unified_diff()
+        .header(&name, &name)
+        .to_string()
 }
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
@@ -157,7 +282,7 @@ struct CachedEntry {
     input_len: usize,
     input_sha256: String,
     output_sha256: String,
-    formatted: leanwisp::Formatted,
+    formatted: Formatted,
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -230,7 +355,7 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn entry_output_digest(key: &Path, input_sha256: &str, formatted: &leanwisp::Formatted) -> String {
+fn entry_output_digest(key: &Path, input_sha256: &str, formatted: &Formatted) -> String {
     let mut material = Vec::new();
     if let Some(name) = key.file_name() {
         material.extend_from_slice(name.as_encoded_bytes());
@@ -247,19 +372,22 @@ fn entry_output_digest(key: &Path, input_sha256: &str, formatted: &leanwisp::For
 }
 
 fn format_text(
-    opts: &Options,
+    run: &Run,
     source: &str,
     path: Option<&Path>,
-    pool: &mut leanwisp::Pool,
-) -> Result<leanwisp::Formatted, String> {
-    let start = path
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let project = resolve_project(opts.project_dir.as_deref(), path);
-    let width = line_width(opts, start)?;
-    let key = (!opts.no_cache)
-        .then(|| cache_key(source, width, project.as_deref()))
+    formatter: &mut Formatter,
+) -> Result<Formatted, String> {
+    let config = Config::find(parent_dir(path))?
+        .map(|(_, config)| config)
+        .unwrap_or_default();
+    let options = leanwisp::Options {
+        width: policy::line_width(run.opts.line_width, config.line_width),
+        project: resolve_project(run.opts.project_dir.as_deref(), path),
+        timeout: policy::timeout(run.opts.timeout, config.timeout),
+    };
+    options.validate().map_err(|e| e.to_string())?;
+    let key = policy::cached(flag(run.opts.cache, run.opts.no_cache), config.cache)
+        .then(|| cache_key(run, source, &options))
         .flatten();
     let input_sha256 = key.as_ref().map(|_| sha256_hex(source.as_bytes()));
     if let (Some(k), Some(expected_input)) = (&key, &input_sha256)
@@ -272,7 +400,9 @@ fn format_text(
     {
         return Ok(cached.formatted);
     }
-    let formatted = leanwisp::format_document_with(pool, source, width, project.as_deref())?;
+    let formatted = formatter
+        .format(source, &options)
+        .map_err(|e| e.to_string())?;
     if let (Some(key), Some(input_sha256)) = (key, input_sha256) {
         store_cached(&key, source.len(), input_sha256, &formatted);
     }
@@ -299,30 +429,55 @@ fn create_private_cache_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn cleanup_stale_cache_versions(root: &Path, active_version: &str) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+/// Whether a name is one that leanwisp creates in its cache directory: a
+/// `<version>+<build ID>` directory or a `<key>.json` file.
+fn is_cache_entry(name: &str, directory: bool) -> bool {
+    let hash = |text: &str| text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    if directory {
+        name.split_once('+').is_some_and(|(version, build)| {
+            version.starts_with(|c: char| c.is_ascii_digit()) && hash(build)
+        })
+    } else {
+        name.strip_suffix(".json").is_some_and(hash)
+    }
+}
+
+/// Delete the entries of the cache directory except those of `active`, and
+/// return the deleted paths. Other files are never touched.
+fn clear_cache(root: &Path, active: Option<&str>) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    for entry in entries.flatten() {
+    let mut removed = Vec::new();
+    let mut failure = None;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str == active_version {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_symlink() {
+        let Some(name) = name.to_str() else { continue };
+        if active == Some(name)
+            || !(kind.is_dir() || kind.is_file())
+            || !is_cache_entry(name, kind.is_dir())
+        {
             continue;
         }
-        if kind.is_dir() && name_str.contains('+') {
-            let _ = std::fs::remove_dir_all(entry.path());
-        } else if kind.is_file() && name_str.ends_with(".json") {
-            let _ = std::fs::remove_file(entry.path());
+        let path = entry.path();
+        let result = if kind.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => removed.push(path),
+            // Another process may clear the same entry.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failure = Some(e),
         }
     }
+    removed.sort();
+    failure.map_or(Ok(removed), Err)
 }
 
 fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -348,12 +503,7 @@ fn next_temp_ticket() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn store_cached(
-    key: &Path,
-    input_len: usize,
-    input_sha256: String,
-    formatted: &leanwisp::Formatted,
-) {
+fn store_cached(key: &Path, input_len: usize, input_sha256: String, formatted: &Formatted) {
     let Some(dir) = key.parent() else { return };
     let entry = CachedEntry {
         schema_version: CACHE_SCHEMA_VERSION,
@@ -371,7 +521,7 @@ fn store_cached(
     if let Some(root) = dir.parent()
         && let Some(active) = dir.file_name().and_then(|n| n.to_str())
     {
-        cleanup_stale_cache_versions(root, active);
+        let _ = clear_cache(root, Some(active));
     }
     let ticket = next_temp_ticket();
     let temporary = key.with_extension(format!("tmp-{}-{ticket}", std::process::id()));
@@ -384,7 +534,7 @@ fn store_cached(
     }
 }
 
-fn lean_path(dir: &Path) -> Option<String> {
+fn lean_path(dir: &Path, timeout: std::time::Duration, debug: bool) -> Option<String> {
     static PATHS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>>,
     > = std::sync::OnceLock::new();
@@ -392,12 +542,17 @@ fn lean_path(dir: &Path) -> Option<String> {
     if let Some(path) = paths.lock().ok()?.get(dir) {
         return path.clone();
     }
-    let path = match std::process::Command::new("lake")
+    let mut command = std::process::Command::new("lake");
+    command
         .args(["env", "printenv", "LEAN_PATH"])
-        .current_dir(dir)
-        .output()
-    {
-        Ok(output) if output.status.success() => {
+        .current_dir(dir);
+    let trace = |message: String| {
+        if debug {
+            eprintln!("leanwisp: {message}");
+        }
+    };
+    let path = match leanwisp::internal::output_within(&mut command, timeout) {
+        Ok(Some(output)) if output.status.success() => {
             String::from_utf8(output.stdout).ok().map(|mut p| {
                 if p.ends_with('\n') {
                     p.pop();
@@ -408,20 +563,20 @@ fn lean_path(dir: &Path) -> Option<String> {
                 p
             })
         }
-        Ok(output) => {
-            if leanwisp::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "leanwisp: lake env printenv LEAN_PATH in {} exited with {}",
-                    dir.display(),
-                    output.status
-                );
-            }
+        Ok(Some(output)) => {
+            trace(format!(
+                "lake env printenv LEAN_PATH in {} exited with {}",
+                dir.display(),
+                output.status
+            ));
+            None
+        }
+        Ok(None) => {
+            trace(format!("lake env in {} timed out", dir.display()));
             None
         }
         Err(error) => {
-            if leanwisp::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("leanwisp: cannot run lake in {}: {error}", dir.display());
-            }
+            trace(format!("cannot run lake in {}: {error}", dir.display()));
             None
         }
     };
@@ -435,7 +590,10 @@ fn cache_version() -> &'static str {
     concat!(env!("CARGO_PKG_VERSION"), "+", env!("LEANWISP_BUILD_ID"))
 }
 
-fn cache_root() -> Option<PathBuf> {
+fn cache_root(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return std::path::absolute(dir).ok();
+    }
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -448,10 +606,11 @@ fn cache_root() -> Option<PathBuf> {
         .map(|base| base.join("leanwisp"))
 }
 
-fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathBuf> {
-    let root = cache_root()?;
+fn cache_key(run: &Run, source: &str, options: &leanwisp::Options) -> Option<PathBuf> {
+    let root = run.cache_root.as_deref()?;
+    let project = options.project.as_deref();
     let search = match project {
-        Some(dir) => lean_path(dir)?,
+        Some(dir) => lean_path(dir, options.timeout, run.debug)?,
         None => std::env::var("LEAN_PATH").unwrap_or_default(),
     };
     let cwd = project.map_or_else(
@@ -463,7 +622,7 @@ fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathB
         .map(|path| cwd.join(path))
         .collect();
     let mut imports = Vec::new();
-    let header = leanwisp::parse_header(source)?;
+    let header = leanwisp::internal::parse_header(source)?;
     let implicit_init = (!header.prelude).then_some("Init");
     for module in implicit_init
         .into_iter()
@@ -492,23 +651,13 @@ fn cache_key(source: &str, width: usize, project: Option<&Path>) -> Option<PathB
             imports.push((module.to_owned(), None));
         }
     }
-    let adapter = match std::env::var_os("LEANWISP_SYNTAX") {
-        Some(binary) => {
-            let path = PathBuf::from(binary);
-            // A PATH lookup can differ under Lake. Skip caching instead of
-            // assuming an unresolved executable is the same one.
-            let stamp = path
-                .is_absolute()
-                .then(|| artifact_stamp(&path).ok().flatten())??;
-            format!("{:?}", (stamp.path, stamp.size, stamp.modified))
-        }
-        None => String::new(),
-    };
-    let hash = leanwisp::cache::key(cache_version(), &adapter, width, source, imports);
+    let stamp = artifact_stamp(run.syntax.path()).ok().flatten()?;
+    let adapter = format!("{:?}", (stamp.path, stamp.size, stamp.modified));
+    let hash = cache::key(cache_version(), &adapter, options.width, source, imports);
     Some(root.join(cache_version()).join(format!("{hash:016x}.json")))
 }
 
-fn artifact_stamp(path: &Path) -> std::io::Result<Option<leanwisp::cache::Stamp>> {
+fn artifact_stamp(path: &Path) -> std::io::Result<Option<cache::Stamp>> {
     let meta = match path.metadata() {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -519,7 +668,7 @@ fn artifact_stamp(path: &Path) -> std::io::Result<Option<leanwisp::cache::Stamp>
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?;
-    Ok(Some(leanwisp::cache::Stamp {
+    Ok(Some(cache::Stamp {
         path: resolved
             .to_str()
             .ok_or_else(|| std::io::Error::other("non-UTF-8 cache path"))?
@@ -645,21 +794,26 @@ fn atomic_write_regular(
     Ok(())
 }
 
-fn format_file(opts: &Options, path: &Path, pool: &mut leanwisp::Pool) -> Report {
+fn format_file(run: &Run, path: &Path, formatter: &mut Formatter) -> Report {
     let mut report = Report {
         path: Some(path.to_owned()),
         changed: false,
         source: String::new(),
+        diff: None,
         kept: Vec::new(),
         error: None,
     };
     let result = (|| {
         let (source, initial_meta) = read_regular_with_metadata(path)?;
-        let formatted = format_text(opts, &source, Some(path), pool)?;
+        let formatted = format_text(run, &source, Some(path), formatter)?;
         report.changed = source != formatted.source;
         report.kept = formatted.kept;
         report.source = formatted.source;
-        if policy::writes(opts.write, report.changed) {
+        report.diff = run
+            .opts
+            .diff
+            .then(|| unified_diff(Some(path), &source, &report.source));
+        if policy::writes(run.write, report.changed) {
             atomic_write_regular(path, &source, &initial_meta, &report.source)?;
         }
         Ok(())
@@ -668,8 +822,42 @@ fn format_file(opts: &Options, path: &Path, pool: &mut leanwisp::Pool) -> Report
     report
 }
 
+/// The `exclude` paths that apply in a directory.
+#[derive(Clone, Default)]
+struct Excludes {
+    root: PathBuf,
+    patterns: Vec<Vec<String>>,
+}
+
+impl Excludes {
+    fn find(dir: &Path) -> Result<Excludes, String> {
+        Ok(match Config::find(dir)? {
+            Some((root, config)) => Excludes {
+                root,
+                patterns: config.excluded()?,
+            },
+            None => Excludes::default(),
+        })
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        !self.patterns.is_empty()
+            && path
+                .strip_prefix(&self.root)
+                .ok()
+                .and_then(components)
+                .is_some_and(|path| policy::excluded(&self.patterns, &path))
+    }
+}
+
 fn lean_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    // `real` is the canonical path of `dir`, which the `exclude` paths refer to.
+    fn walk(
+        dir: &Path,
+        real: &Path,
+        excludes: &Excludes,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?
             .collect::<Result<_, _>>()
@@ -678,12 +866,17 @@ fn lean_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         for entry in entries {
             let path = entry.path();
             let name = entry.file_name();
+            let real = real.join(&name);
             let kind = entry
                 .file_type()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             match policy::entry(name.to_string_lossy(), kind.is_symlink(), kind.is_dir()) {
                 Entry::Skip => {}
-                Entry::Descend => walk(&path, out)?,
+                _ if excludes.contains(&real) => {}
+                Entry::Descend if real.join(CONFIG_FILE).is_file() => {
+                    walk(&path, &real, &Excludes::find(&real)?, out)?;
+                }
+                Entry::Descend => walk(&path, &real, excludes, out)?,
                 Entry::Format if kind.is_file() => out.push(path),
                 Entry::Format => {}
             }
@@ -694,7 +887,10 @@ fn lean_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     for path in paths {
         let kind = input_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if kind.is_dir() {
-            walk(path, &mut files)?;
+            let real = path
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            walk(path, &real, &Excludes::find(&real)?, &mut files)?;
         } else if kind.is_file() {
             files.push(path.clone());
         } else {
@@ -717,13 +913,13 @@ fn lean_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 }
 
 #[cfg(test)]
-fn schedule(files: &[PathBuf], jobs: usize) -> Vec<Vec<usize>> {
+fn assign(files: &[PathBuf], jobs: usize) -> Vec<Vec<usize>> {
     schedule_with_project(None, files, jobs)
 }
 
 const SCHEDULE_PREFIX_BYTES: usize = 8192;
 
-fn read_schedule_header(path: &Path) -> (usize, Option<leanwisp::HeaderInfo>) {
+fn read_schedule_header(path: &Path) -> (usize, Option<leanwisp::internal::HeaderInfo>) {
     let Ok(meta) = input_metadata(path) else {
         return (1, None);
     };
@@ -770,20 +966,20 @@ fn read_schedule_header(path: &Path) -> (usize, Option<leanwisp::HeaderInfo>) {
         }
         Err(_) => return (size, None),
     };
-    let header = match leanwisp::parse_header_prefix(prefix, truncated) {
-        leanwisp::PrefixHeader::Parsed(h) => Some(h),
-        leanwisp::PrefixHeader::Unsupported => None,
-        leanwisp::PrefixHeader::Incomplete => {
+    let header = match leanwisp::internal::parse_header_prefix(prefix, truncated) {
+        leanwisp::internal::PrefixHeader::Parsed(h) => Some(h),
+        leanwisp::internal::PrefixHeader::Unsupported => None,
+        leanwisp::internal::PrefixHeader::Incomplete => {
             drop(file);
             read_regular(path)
                 .ok()
-                .and_then(|s| leanwisp::parse_header(&s))
+                .and_then(|s| leanwisp::internal::parse_header(&s))
         }
     };
     (size, header)
 }
 
-type ScheduleKey = (Option<PathBuf>, Option<leanwisp::HeaderInfo>);
+type ScheduleKey = (Option<PathBuf>, Option<leanwisp::internal::HeaderInfo>);
 
 fn schedule_with_project(
     explicit_project: Option<&Path>,
@@ -797,28 +993,48 @@ fn schedule_with_project(
         let project = resolve_project(explicit_project, Some(file));
         groups.entry((project, header)).or_default().push((i, size));
     }
-    leanwisp::schedule::assign(jobs, groups.into_values().collect())
+    schedule::assign(jobs, groups.into_values().collect())
 }
 
-fn run_paths(opts: &Options, paths: &[PathBuf]) -> Result<Vec<Report>, String> {
+/// The reports of the formatted files, and the number of files that --fail-fast skipped.
+fn run_paths(run: &Run, paths: &[PathBuf]) -> Result<(Vec<Report>, usize), String> {
     let files = lean_files(paths)?;
+    let configured = Config::find(Path::new("."))?.and_then(|(_, config)| config.jobs);
     let jobs = policy::jobs(
-        opts.jobs,
+        run.opts.jobs,
+        configured,
         std::thread::available_parallelism().map_or(1, usize::from),
     );
-    let groups = schedule_with_project(opts.project_dir.as_deref(), &files, jobs);
+    let groups = schedule_with_project(run.opts.project_dir.as_deref(), &files, jobs);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let stopped = std::sync::atomic::AtomicBool::new(false);
     let reports = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..policy::workers(jobs, groups.len()) {
             scope.spawn(|| {
-                let mut pool = leanwisp::Pool::default();
-                loop {
-                    let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(group) = groups.get(g) else { break };
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut formatter = run.formatter();
+                while let Some(group) = groups.get(next.fetch_add(1, Relaxed)) {
                     for &i in group {
-                        let report = format_file(opts, &files[i], &mut pool);
-                        reports.lock().unwrap().push((i, report));
+                        if stopped.load(Relaxed) {
+                            return;
+                        }
+                        let report = format_file(run, &files[i], &mut formatter);
+                        if policy::stops(run.opts.fail_fast, run.check, run.write, outcome(&report))
+                        {
+                            stopped.store(true, Relaxed);
+                        }
+                        let mut reports = reports.lock().unwrap();
+                        if run.opts.progress {
+                            eprintln!(
+                                "[{}/{}] {} {}",
+                                reports.len() + 1,
+                                files.len(),
+                                status_name(&report, run.write),
+                                files[i].display()
+                            );
+                        }
+                        reports.push((i, report));
                     }
                 }
             });
@@ -826,7 +1042,17 @@ fn run_paths(opts: &Options, paths: &[PathBuf]) -> Result<Vec<Report>, String> {
     });
     let mut reports = reports.into_inner().unwrap();
     reports.sort_by_key(|(i, _)| *i);
-    Ok(reports.into_iter().map(|(_, r)| r).collect())
+    let skipped = files.len() - reports.len();
+    Ok((reports.into_iter().map(|(_, r)| r).collect(), skipped))
+}
+
+fn status_name(report: &Report, write: bool) -> &'static str {
+    match policy::status(outcome(report), write) {
+        Status::Error => "error",
+        Status::Formatted => "formatted",
+        Status::Changed => "changed",
+        Status::Unchanged => "unchanged",
+    }
 }
 
 fn outcome(report: &Report) -> Outcome {
@@ -836,15 +1062,14 @@ fn outcome(report: &Report) -> Outcome {
     }
 }
 
-fn kept_mode(kept: &leanwisp::Kept) -> &'static str {
-    if kept.verbatim {
-        "source"
-    } else {
-        "line-breaks"
+fn kept_mode(kept: &Kept) -> &'static str {
+    match kept.mode {
+        KeptMode::Source => "source",
+        KeptMode::LineBreaks => "line-breaks",
     }
 }
 
-fn kept_json(kept: &[leanwisp::Kept]) -> serde_json::Value {
+fn kept_json(kept: &[Kept]) -> serde_json::Value {
     kept.iter()
         .map(|k| json!({"Line": k.line, "Reason": k.reason, "Kept": kept_mode(k)}))
         .collect()
@@ -879,116 +1104,132 @@ fn write_stdout(bytes: &[u8]) -> Result<StdoutOutcome, String> {
     }
 }
 
-fn run(cli: Cli) -> Result<i32, String> {
-    leanwisp::DEBUG.store(cli.debug, std::sync::atomic::Ordering::Relaxed);
-    let Commands::Source { command } = cli.command;
-    let check = matches!(command, Source::CheckSource(_));
-    let (Source::FormatSource(opts) | Source::CheckSource(opts)) = command;
-    if !policy::writable(opts.write, check, opts.input.source.is_some()) {
-        return Err("--write requires format-source with --file or --paths".into());
-    }
-    if let Some(width) = opts.line_width {
-        validate_width(width)?;
-    }
-    if let Some(paths) = &opts.input.paths {
-        let reports = run_paths(&opts, paths)?;
-        let out_text = match cli.output {
-            Output::Json => {
-                let files: Vec<_> = reports
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "Path": r.path.as_ref().map(|p| p.display().to_string()),
-                            "Changed": r.changed,
-                            "Kept": kept_json(&r.kept),
-                            "Error": r.error,
-                        })
-                    })
-                    .collect();
-                format!("{}\n", json!({ "Files": files }))
-            }
-            Output::Text | Output::Table => {
-                use std::fmt::Write as _;
-                let mut buf = String::new();
-                if matches!(cli.output, Output::Table) {
-                    buf.push_str("Status\tKept\tPath\n");
-                }
-                for r in &reports {
-                    let status = match policy::status(outcome(r), opts.write) {
-                        Status::Error => "error",
-                        Status::Formatted => "formatted",
-                        Status::Changed => "changed",
-                        Status::Unchanged => "unchanged",
-                    };
-                    let path = r.path.as_ref().map(|p| p.display().to_string());
-                    let _ = writeln!(
-                        buf,
-                        "{status}\t{}\t{}",
-                        r.kept.len(),
-                        path.unwrap_or_default()
-                    );
-                }
-                buf
-            }
-        };
-        if matches!(
-            write_stdout(out_text.as_bytes())?,
-            StdoutOutcome::BrokenPipe
-        ) {
-            return Ok(0);
+/// Print the output of a run. Returns whether anyone read it.
+fn emit(text: &str) -> Result<bool, String> {
+    Ok(matches!(
+        write_stdout(text.as_bytes())?,
+        StdoutOutcome::Written
+    ))
+}
+
+fn run_cache(output: Output, root: Option<PathBuf>, command: Cache) -> Result<i32, String> {
+    let Cache::Clear = command;
+    let root = root.ok_or("no cache directory: set --cache-dir, XDG_CACHE_HOME or HOME")?;
+    let removed = clear_cache(&root, None).map_err(|e| format!("{}: {e}", root.display()))?;
+    let removed: Vec<_> = removed.iter().map(|p| p.display().to_string()).collect();
+    let lines: String = removed.iter().map(|path| format!("{path}\n")).collect();
+    emit(&match output {
+        Output::Json => format!(
+            "{}\n",
+            json!({"Path": root.display().to_string(), "Removed": removed})
+        ),
+        Output::Text => lines,
+        Output::Table => format!("Removed\n{lines}"),
+    })?;
+    Ok(0)
+}
+
+fn report_paths(run: &Run, output: Output, paths: &[PathBuf]) -> Result<i32, String> {
+    let (reports, skipped) = run_paths(run, paths)?;
+    let text = match output {
+        Output::Json => {
+            let files: Vec<_> = reports
+                .iter()
+                .map(|r| {
+                    let mut file = json!({
+                        "Path": r.path.as_ref().map(|p| p.display().to_string()),
+                        "Changed": r.changed,
+                        "Kept": kept_json(&r.kept),
+                        "Error": r.error,
+                    });
+                    if run.opts.diff {
+                        file["Diff"] = json!(r.diff);
+                    }
+                    file
+                })
+                .collect();
+            format!("{}\n", json!({ "Files": files, "Skipped": skipped }))
         }
-        for r in &reports {
-            warn_kept(r);
-            if let Some(error) = &r.error {
+        Output::Text if run.opts.diff => reports.iter().filter_map(|r| r.diff.as_deref()).collect(),
+        Output::Text | Output::Table => {
+            use std::fmt::Write as _;
+            let mut buf = String::new();
+            if matches!(output, Output::Table) {
+                buf.push_str("Status\tKept\tPath\n");
+            }
+            for r in &reports {
                 let path = r.path.as_ref().map(|p| p.display().to_string());
-                eprintln!("{}: {error}", path.unwrap_or_default());
+                let _ = writeln!(
+                    buf,
+                    "{}\t{}\t{}",
+                    status_name(r, run.write),
+                    r.kept.len(),
+                    path.unwrap_or_default()
+                );
             }
+            buf
         }
-        return Ok(policy::exit_code(
-            check,
-            opts.write,
-            reports.iter().map(outcome).collect(),
-        ));
+    };
+    if !emit(&text)? {
+        return Ok(0);
     }
-    let report = if let Some(path) = &opts.input.file {
-        format_file(&opts, path, &mut leanwisp::Pool::default())
-    } else {
-        let location = policy::locate(opts.input.source.as_deref().expect("input required"));
-        if opts.stdin_filename.is_some() && !matches!(&location, Location::Stdin) {
-            return Err("--stdin-filename requires --source file:///dev/stdin".into());
+    for r in &reports {
+        warn_kept(r);
+        if let Some(error) = &r.error {
+            let path = r.path.as_ref().map(|p| p.display().to_string());
+            eprintln!("{}: {error}", path.unwrap_or_default());
         }
-        let (source, path) = match location {
-            Location::Stdin => {
-                let mut data = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut data)
-                    .map_err(|e| e.to_string())?;
-                (data, opts.stdin_filename.clone())
-            }
-            Location::File { path } => {
-                let path = PathBuf::from(path);
-                let source = read_regular(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                (source, Some(path))
-            }
-            Location::Literal { text } => (text, None),
-        };
-        let formatted = format_text(
-            &opts,
-            &source,
-            path.as_deref(),
-            &mut leanwisp::Pool::default(),
-        )
-        .map_err(|e| match &path {
+    }
+    if skipped > 0 {
+        eprintln!("{skipped} files skipped after the first failure");
+    }
+    Ok(policy::exit_code(
+        run.check,
+        run.write,
+        reports.iter().map(outcome).collect(),
+    ))
+}
+
+fn format_location(run: &Run, location: Location) -> Result<Report, String> {
+    let (source, path) = match location {
+        Location::Stdin => {
+            let mut data = String::new();
+            std::io::stdin()
+                .read_to_string(&mut data)
+                .map_err(|e| e.to_string())?;
+            (data, run.opts.stdin_filename.clone())
+        }
+        Location::File { path } => {
+            let path = PathBuf::from(path);
+            let source = read_regular(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            (source, Some(path))
+        }
+        Location::Literal { text } => (text, None),
+    };
+    let formatted = format_text(run, &source, path.as_deref(), &mut run.formatter()).map_err(
+        |e| match &path {
             Some(path) => format!("{}: {e}", path.display()),
             None => e,
-        })?;
-        Report {
-            path,
-            changed: source != formatted.source,
-            source: formatted.source,
-            kept: formatted.kept,
-            error: None,
-        }
+        },
+    )?;
+    Ok(Report {
+        changed: source != formatted.source,
+        diff: run
+            .opts
+            .diff
+            .then(|| unified_diff(path.as_deref(), &source, &formatted.source)),
+        path,
+        source: formatted.source,
+        kept: formatted.kept,
+        error: None,
+    })
+}
+
+fn report_single(run: &Run, output: Output, location: Option<Location>) -> Result<i32, String> {
+    let report = match (location, &run.opts.input.file) {
+        (Some(location), _) => format_location(run, location)?,
+        (None, Some(path)) => format_file(run, path, &mut run.formatter()),
+        (None, None) => unreachable!("clap requires an input"),
     };
     if let Some(error) = report.error {
         return Err(match report.path {
@@ -997,24 +1238,90 @@ fn run(cli: Cli) -> Result<i32, String> {
         });
     }
     warn_kept(&report);
-    let out_text = match cli.output {
-        Output::Json => format!(
-            "{}\n",
-            json!({"Changed": report.changed, "Source": report.source, "Kept": kept_json(&report.kept)})
-        ),
-        Output::Text => report.source.clone(),
+    let text = match output {
+        Output::Json => {
+            let mut value = json!({
+                "Changed": report.changed,
+                "Source": report.source,
+                "Kept": kept_json(&report.kept),
+            });
+            if let Some(diff) = &report.diff {
+                value["Diff"] = json!(diff);
+            }
+            format!("{value}\n")
+        }
+        Output::Text => report.diff.clone().unwrap_or_else(|| report.source.clone()),
         Output::Table => format!("Changed\tKept\n{}\t{}\n", report.changed, report.kept.len()),
     };
-    if matches!(
-        write_stdout(out_text.as_bytes())?,
-        StdoutOutcome::BrokenPipe
-    ) {
+    if !emit(&text)? {
         return Ok(0);
     }
-    Ok(policy::exit_code(check, opts.write, vec![outcome(&report)]))
+    Ok(policy::exit_code(
+        run.check,
+        run.write,
+        vec![outcome(&report)],
+    ))
 }
+
+fn run(cli: Cli) -> Result<i32, Failure> {
+    let cache_root = cache_root(cli.cache_dir.as_deref());
+    let (opts, check, write) = match cli.command {
+        Commands::Cache { command } => return Ok(run_cache(cli.output, cache_root, command)?),
+        Commands::Source { command } => match command {
+            Source::FormatSource(format) => (format.options, false, format.write),
+            Source::CheckSource(opts) => (opts, true, false),
+        },
+    };
+    let location = if opts.input.stdin {
+        Some(Location::Stdin)
+    } else {
+        opts.input.source.as_deref().map(policy::locate)
+    };
+    if !policy::writable(write, location.is_some()) {
+        return Err(Failure::Usage("--write requires --file or --paths".into()));
+    }
+    let stdin = matches!(location, Some(Location::Stdin));
+    if !policy::filename_allowed(opts.stdin_filename.is_some(), stdin) {
+        return Err(Failure::Usage(
+            "--stdin-filename requires --stdin or --source file:///dev/stdin".into(),
+        ));
+    }
+    if opts.diff && matches!(cli.output, Output::Table) {
+        return Err(Failure::Usage(
+            "--diff requires --output json or --output text".into(),
+        ));
+    }
+    opts.line_width.map(validate_width).transpose()?;
+    opts.timeout.map(validate_timeout).transpose()?;
+    let run = Run {
+        opts,
+        check,
+        write,
+        debug: cli.debug,
+        syntax: SyntaxAdapter::locate().map_err(|e| e.to_string())?,
+        cache_root,
+    };
+    Ok(match &run.opts.input.paths {
+        Some(paths) => report_paths(&run, cli.output, paths)?,
+        None => report_single(&run, cli.output, location)?,
+    })
+}
+
+/// Accept `help` after a command that takes options, as its groups do.
+fn expand_help(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if let [.., group, command, last] = args.as_mut_slice()
+        && last == "help"
+        && ((group == "source" && (command == "format-source" || command == "check-source"))
+            || (group == "cache" && command == "clear"))
+    {
+        *last = "--help".into();
+    }
+    args
+}
+
 fn main() {
-    let cli = Cli::try_parse().unwrap_or_else(|e| {
+    let args = expand_help(std::env::args_os().collect());
+    let cli = Cli::try_parse_from(args).unwrap_or_else(|e| {
         let success = matches!(
             e.kind(),
             clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
@@ -1022,17 +1329,19 @@ fn main() {
         let _ = e.print();
         std::process::exit(if success { 0 } else { policy::usage_status() });
     });
-    match run(cli) {
+    let (message, status) = match run(cli) {
         Ok(code) => std::process::exit(code),
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(policy::failure_status());
-        }
-    }
+        Err(Failure::Usage(message)) => (message, policy::usage_status()),
+        Err(Failure::Failed(message)) => (message, policy::failure_status()),
+    };
+    eprintln!("{message}");
+    std::process::exit(status);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{cache, schedule};
+
     struct TempDir(std::path::PathBuf);
 
     impl TempDir {
@@ -1081,14 +1390,14 @@ mod tests {
             groups
         };
         assert_eq!(
-            sorted(super::schedule(&files, 1)),
+            sorted(super::assign(&files, 1)),
             [vec![0, 1, 2, 3], vec![4]]
         );
         assert_eq!(
-            sorted(super::schedule(&files, 3)),
+            sorted(super::assign(&files, 3)),
             [vec![0, 2], vec![1, 3], vec![4]]
         );
-        assert_eq!(sorted(super::schedule(&files, 8)).len(), 5);
+        assert_eq!(sorted(super::assign(&files, 8)).len(), 5);
     }
 
     #[test]
@@ -1096,11 +1405,11 @@ mod tests {
         std::thread::spawn(|| {
             let one: Vec<Vec<(usize, usize)>> =
                 vec![(0..100_000).map(|i| (i, i % 97 + 1)).collect()];
-            let groups = leanwisp::schedule::assign(6, one);
+            let groups = schedule::assign(6, one);
             assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 100_000);
             let many: Vec<Vec<(usize, usize)>> =
                 (0..100_000).map(|i| vec![(i, i % 97 + 1)]).collect();
-            assert_eq!(leanwisp::schedule::assign(6, many).len(), 100_000);
+            assert_eq!(schedule::assign(6, many).len(), 100_000);
         })
         .join()
         .unwrap();
@@ -1116,8 +1425,8 @@ mod tests {
         assert!(!build_id.is_empty());
         assert_ne!(version, pkg_version);
         assert_ne!(
-            leanwisp::cache::key(version, "", 100, "def a := 1\n", vec![]),
-            leanwisp::cache::key(pkg_version, "", 100, "def a := 1\n", vec![]),
+            cache::key(version, "", 100, "def a := 1\n", vec![]),
+            cache::key(pkg_version, "", 100, "def a := 1\n", vec![]),
         );
     }
 
@@ -1152,7 +1461,7 @@ mod tests {
         let long_comment = "-- ".to_owned() + &"x".repeat(9000) + "\nimport A\ndef l := 5\n";
         std::fs::write(&f4, long_comment).unwrap();
 
-        let mut groups = super::schedule(&[f0, f1, f2, f3, f4], 1);
+        let mut groups = super::assign(&[f0, f1, f2, f3, f4], 1);
         groups.iter_mut().for_each(|g| g.sort());
         groups.sort();
         // f0, f1, and f4 share (p1, non-module import A); f2 is in p2; f3 has `module`.

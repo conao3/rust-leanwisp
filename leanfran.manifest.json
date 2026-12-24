@@ -1,0 +1,44 @@
+{
+  "format": "leanfran-manifest",
+  "version": 1,
+  "languages": {
+    "rust": {
+      "compiler": "8/4.35.0",
+      "require": [],
+      "inputs": "",
+      "blocks": [
+        {
+          "name": "leanwisp::cache::model",
+          "source": "src/cache.rs",
+          "hash": "81dda2f38a3bf4aade2cb4ff1be88e442a0380bfc07507b999cd6d478c32f33f",
+          "files": [".leanfran/rust/cache/81dda2f38a3bf4aade2cb4ff1be88e442a0380bfc07507b999cd6d478c32f33f.rs"]
+        },
+        {
+          "name": "leanwisp::fallback::model",
+          "source": "src/fallback.rs",
+          "hash": "177c9af5d6494b41844cbd545e7a3164123d0f15e8f1b13454bba7e91c476855",
+          "files": [".leanfran/rust/cache/177c9af5d6494b41844cbd545e7a3164123d0f15e8f1b13454bba7e91c476855.rs"]
+        },
+        {
+          "name": "leanwisp::layout::model",
+          "source": "src/layout.rs",
+          "hash": "cd6ed9748bb290c951fa9746b70d37f40562691a6bc5dfaad98c955718cd60f2",
+          "files": [".leanfran/rust/cache/cd6ed9748bb290c951fa9746b70d37f40562691a6bc5dfaad98c955718cd60f2.rs"]
+        },
+        {
+          "name": "leanwisp::policy::model",
+          "source": "src/policy.rs",
+          "hash": "cccb46c955f25d0f9150a89877e09a0b2833bcee25b9913b0cf7be97db494820",
+          "files": [".leanfran/rust/cache/cccb46c955f25d0f9150a89877e09a0b2833bcee25b9913b0cf7be97db494820.rs"]
+        },
+        {
+          "name": "leanwisp::schedule::model",
+          "source": "src/schedule.rs",
+          "hash": "a4dbbac9626f31ea34c2116008ba67a699e5a19342b8194f2fc1717d29fbabac",
+          "files": [".leanfran/rust/cache/a4dbbac9626f31ea34c2116008ba67a699e5a19342b8194f2fc1717d29fbabac.rs"]
+        }
+      ],
+      "files": []
+    }
+  }
+}

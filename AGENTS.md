@@ -39,7 +39,11 @@ group or line break.
   (`commentVerdict_blame`), a stability failure is reported exactly when the two
   renderings differ (`stabilityVerdict_isSome`), and a parse failure falls on the
   file exactly when the command starts or the error offset are missing
-  (`parseBlame_file_iff`).
+  (`parseBlame_file_iff`). With equal command counts the blamed commands are those
+  whose trees differ (`blame_same_count`, `mem_differing`); when commands were lost
+  or added, the first difference is blamed (`blame_first`), or the last common
+  command when 1 side only ends earlier (`blame_shorter`). Escalations are recorded
+  in the order in which they happen (`escalateOne_prefix`).
 - `src/layout.rs`: the width and indentation rules of the renderer. `fits` and
   `needsContext` decide whether a group stays on one line; `softblockIndent`,
   `blockIndent` and `breakIndent` give the indentation after `by`/`do` blocks and
@@ -57,19 +61,33 @@ group or line break.
   across `--paths` workers. Theorems: every file is assigned exactly once
   (`schedule_perm`), a scheduled group never mixes files of different imports
   (`schedule_within`), and splitting never lengthens the estimated run
-  (`refine_makespan`).
-- `src/policy.rs`: the accepted line width and its default, the number of jobs and
-  workers, which directory entries `--paths` formats (`entry`), how `--source` is
-  read (`locate`), when `--write` is allowed and applied, the status of a file and
+  (`refine_makespan`). The group that is split has the largest weight among those
+  with several files (`heaviest_max`, `heaviest_none_iff`), the sizes of its halves
+  differ by at most the largest file (`halve_balanced`), a split that does not
+  lengthen the run is taken (`refine_split`), and the groups that take longest start
+  first (`order_sorted`).
+- `src/policy.rs`: the accepted line width and response timeout with their defaults,
+  the number of jobs and workers, the precedence of the command line over
+  `leanwisp.toml` (`lineWidth`, `timeout`, `jobs`, `cached`), which directory entries
+  `--paths` formats (`entry`) and which paths `exclude` skips (`excluded`), the
+  toolchain pins that a release accepts (`toolchainAccepted`), how `--source` is read
+  (`locate`), when `--write` and `--stdin-filename` are allowed (`writable`,
+  `filenameAllowed`), when `--fail-fast` stops (`stops`), the status of a file and
   the exit status. Theorems: `default_width_is_valid`, `jobs_bounds`,
-  `jobs_requested`, `jobs_default`, `workers_bounds`,
+  `jobs_requested`, `jobs_configured`, `jobs_default`, `workers_bounds`,
+  `default_timeout_is_valid`, `validTimeout_iff`, `timeout_flag`,
+  `timeout_configured`, `cached_flag`, `cached_configured`, `cached_default`,
+  `excluded_iff`, `toolchainTag_append`, `withoutV_v`, `withoutV_other`,
+  `pinnedVersion_iff`, `pinnedVersion_digit`, `toolchainAccepted_iff`,
   `hidden_and_symlinks_are_skipped`, `entry_format_iff`, `entry_descend_iff`,
-  `locate_stdin`, `locate_literal`, `check_never_writes`, `writable_iff`,
-  `exitCode_cases`, `check_passes_iff`, `format_passes_iff`, `status_error_iff`,
-  `status_formatted_iff`, `status_changed_iff`.
+  `locate_stdin`, `locate_literal`, `writable_iff`, `filenameAllowed_iff`,
+  `stops_fails`, `stops_iff`, `exitCode_cases`, `check_passes_iff`,
+  `format_passes_iff`, `status_error_iff`, `status_formatted_iff`,
+  `status_changed_iff`.
 - `src/cache.rs`: the fields of a cache key and their FNV-1a hash (`fields`,
   `key`). Theorem: the fields determine the build, the adapter, the width, the
-  source and every import with its `.olean` stamp (`fields_injective`).
+  source and every import with its `.olean` stamp (`fields_injective`), and the width
+  is serialized in 8 bytes (`fields_width`).
   `fields_injective` guarantees injectivity of the serialized field sequence
   before hashing, whereas collision resistance of the 64-bit FNV-1a hash is
   outside its scope (Rust verifies input length and SHA-256 digests on cache
@@ -82,28 +100,40 @@ runs the theorems about it on the broken versions. `make audit`
 (`lake -d audit build --wfail`) runs on the developer's machine after a change to a
 generated function or a theorem. It fails when a function has no theorem, when no broken version of it is refuted,
 when a broken version satisfies every theorem but changes the output (a hole), or
-when no input satisfies a theorem's hypotheses. It covers `entry`, `locate`,
-`validWidth`, `lineWidth`, `jobs`, `workers`, `writable`, `writes`, `status`,
-`exitCode`, `escalate`, `lineKept`, `syntaxVerdict`, `commentVerdict`,
-`stabilityVerdict`, `parseBlame`, `importsFields`, `softblockIndent`,
-`blockIndent`, `breakIndent`, `fits`, `needsContext`, `alignAction` and `schedule`:
-155 broken versions, 140 refuted, 11 with the same output on every input tried,
-4 that do not typecheck (snapshot figures; the output of `make audit` is
-authoritative). A function added to a block gets a theorem and an
-`#assay` line in the same change. `key` stays outside the audit: the theorems
-about it are those of `fields` and `importsFields`, and `fields_injective` leaves
-the byte count of the width field free (`#assay model.fields` reports the two
-holes). The constants `defaultWidth`, `usageStatus`, `failureStatus`, `minWidth`
-and `maxWidth` are outside it too: a theorem about one of them alone would repeat
-its value.
+when no input satisfies a theorem's hypotheses. `audit/Audit/` has a file per block
+and, for speed, separate files for the helper functions inside the blocks
+(`FallbackHelpers`, `ScheduleHelpers`) and for parts of the policy (`Limits`,
+`Paths`, `Toolchain`), which Lake builds in parallel. Every generated function
+that Rust calls is covered except `key`, whose theorems are those of `fields` and
+`importsFields`, and `measure`, which only the unit tests call. A helper function is listed separately when a theorem states its
+result; the others are run by the functions that call them. The numeric policies
+use `assay.maxSize` of at least 500, so that random inputs pass their bounds.
+`using` names the theorems that specify a function: leanassay warns about a theorem
+that refutes no broken version, and the audit treats warnings as errors.
+The audit covers 54 functions: 352 broken versions, 319 refuted, 14 with the same
+output on every input tried, 19 that do not typecheck (snapshot figures; the output
+of `make audit` is authoritative).
+A function added to a block gets a theorem and an `#assay` line in the same change.
+The constants `defaultWidth`, `usageStatus`, `failureStatus`, `minWidth`,
+`maxWidth`, `minTimeout`, `maxTimeout` and `defaultTimeout` are outside the audit: a
+theorem about 1 of them alone would repeat its value.
 
 Two Lean definitions specify code that runs in Rust. `measure` in `src/layout.rs`
 is the width measurement of a document (theorems: `measure_append_assoc`,
 `measure_nil_append`, `measure_group`, `measure_hard_line`, `measure_finish_line`),
 and `validRanges` in `src/fallback.rs` is the acceptance of the adapter's token
-ranges (`validRanges_sound`: in order, without overlap, inside the source). The
-unit tests of `src/lib.rs` compare the Rust `measure` and `valid_ranges` with them
+ranges (`validRanges_sound`, `validRanges_complete`: exactly those in order, without
+overlap and inside the source). The unit tests in `src/tests.rs` compare the Rust `measure` and `valid_ranges` with them
 on generated inputs and on the documents of the fixtures.
+
+The other modules are Rust: `src/lib.rs` (the public `Formatter` and the
+per-command fallback loop), `src/adapter.rs` (finding, starting and calling the Lean
+adapter, the process pool), `src/process.rs` (process groups and time limits),
+`src/render.rs` (the document renderer), `src/trivia.rs` (whitespace and comments),
+`src/imports.rs` (import headers), `src/toolchain.rs` (the `lean-toolchain` check),
+`src/error.rs` (`Error`) and `src/main.rs` (the command line). The documented items
+of the crate are its stable API; `internal`, `cache`, `policy` and `schedule` are
+`#[doc(hidden)]` and exist for the binary and the tests.
 
 Rust owns the command line, configuration and source files, the cache directory,
 the adapter process, grouping files by their imports, and every walk over
@@ -145,6 +175,11 @@ differ only in line breaks must format identically. Acceptance on the Mathlib
 sample is compilation, idempotence and no increase in Mathlib's style linter
 warnings; the number of changed lines is reported, not a goal.
 
+A result is accepted from 1 Lean version only: `src/toolchain.rs` compares the
+project's `lean-toolchain` with the repository's own file, and an update of Lean
+changes `lean-toolchain`, `flake.lock` and the tests together. Every wait for the adapter goes through the time limit of
+`src/process.rs`. The adapter's location never comes from the formatted project.
+
 Mathlib regressions include comment placement and module docs, following-context
 width checks, align measurement, semicolon proofs, pattern-let failure
 continuations, original token spellings, `elab` syntax, untagged literal tokens
@@ -152,30 +187,34 @@ and notation referencing unelaborated local declarations. Keep the read-only
 `tools/check-mathlib.py` sample and `docs/mathlib-evaluation.md` evidence
 consistent. The optional Mathlib check requires existing Lean 4.35.0 build
 artifacts; it does not belong in the default `make check`.
+`.github/workflows/mathlib.yml` runs it weekly at the pinned commit against
+`docs/mathlib-results.json`. `.github/workflows/actions.lock` pins the actions of
+every workflow; regenerate it with `gh actions-lock` after changing one.
 
 ## Generation and verification
 
-Leankeel checks `lean/LeanRustGen` and `tests/fixtures` against `leankeel.toml` in
+Leankeel checks `.leanfran/rust/workspace/LeanRustGen/Embed` and `tests/fixtures` against `leankeel.toml` in
 `make check`. Keep all six rules at `deny` for the proofs. `make audit` pins leanassay
 to `da091b2d76c449ecb2894de1e7f9650c5a2edb0f` and treats warnings as errors.
 Only `native/Format.lean` uses `native/leankeel.toml`: loading the parser environment
 requires unsafe declarations and `lcProof`. Neither exception applies to proofs.
 
-- The build script (`build.rs`) generates Rust for every `lean!` block and
-  computes `LEANWISP_BUILD_ID` by hashing `src/**/*.rs`, `native/Format.lean`,
-  `Cargo.lock`, `flake.lock` and `lean-toolchain` so result-cache keys and
-  versioned cache subdirectories automatically invalidate across builds. A block
-  whose source changed needs the `leanfran` executable of the dev shell
-  (`LEANFRAN_CLI`): it writes the Lean source to `lean/LeanRustGen/`, checks the
-  theorems with `lake build` and writes the Rust to `.leanfran/cache/`. Commit
-  `lean/` and `.leanfran/cache/` together with the block. `nix build` sets
-  `LEANFRAN_OFFLINE=1` and uses the committed cache only.
-- `nix develop --command make check`: `nix fmt -- --ci`, Clippy,
-  `lake -d lean build --wfail` (the theorems; a warning or a `sorry` fails),
-  the comparison of `.leanfran/cache/` and `lean/` with what the build generated, and
-  `cargo test` (the comparisons with the Lean definitions, 100,000-element inputs
-  to the generated functions on a worker's stack, and the formatter tests of `tests/format.rs`, which run the
-  adapter).
+- `nix develop --command make generate` runs `leanfran --lang rust sync` after a
+  `lean!` block changed. It writes the Lean source to the disposable Lake package
+  `.leanfran/rust/workspace` (ignored by Git), checks the theorems, and writes the
+  Rust to `.leanfran/rust/cache/` and the block list to `leanfran.manifest.json`.
+  Commit both together with the block.
+- The build script (`build.rs`) copies the generated Rust from the cache without
+  Lean and fails when a block is out of date. It computes `LEANWISP_BUILD_ID` by
+  hashing `src/**/*.rs`, `native/Format.lean`, `Cargo.lock`, `flake.lock` and
+  `lean-toolchain` so result-cache keys and versioned cache subdirectories
+  automatically invalidate across builds.
+- `nix develop --command make check`: `make generate`, `nix fmt -- --ci`, Clippy,
+  `lake -d .leanfran/rust/workspace build --wfail` (the theorems; a warning or a
+  `sorry` fails), Leankeel, the comparison of the committed generated files with what
+  `make generate` wrote, and `cargo test` (the comparisons with the Lean definitions,
+  100,000-element inputs to the generated functions on a worker's stack, and the
+  formatter tests of `tests/format.rs`, which run the adapter).
 - `nix develop --command make audit`: the audit of the theorems with leanassay; Lake
   fetches leanassay and plausible at the revisions of `audit/lake-manifest.json`.
 - `nix build`: the package with the adapter; its check phase runs the same tests.
@@ -194,3 +233,6 @@ Use `minor` or `major` for a larger version bump.
 ```sh
 gh workflow run release.yml --repo conao3/rust-leanwisp --ref master -f version_bump=patch
 ```
+
+An incompatible change to the library API or the command line needs at least
+`minor` before 1.0.

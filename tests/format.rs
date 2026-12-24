@@ -1,4 +1,19 @@
-use leanwisp::{format_document, format_source};
+use leanwisp::{Error, Formatted, Formatter, KeptMode, Options};
+
+fn format_document(source: &str, width: usize) -> Result<Formatted, Error> {
+    let options = Options {
+        width,
+        ..Options::default()
+    };
+    Formatter::new()?.format(source, &options)
+}
+
+/// Format a source whose commands all have a canonical layout.
+fn format_source(source: &str, width: usize) -> Result<String, Error> {
+    let result = format_document(source, width)?;
+    assert!(result.kept.is_empty(), "{:?}", result.kept);
+    Ok(result.source)
+}
 
 struct TempDir(std::path::PathBuf);
 
@@ -259,6 +274,10 @@ fn cli_and_lake_project() {
         vec!["help"],
         vec!["source", "help"],
         vec!["source", "format-source", "--help"],
+        vec!["source", "format-source", "help"],
+        vec!["source", "check-source", "help"],
+        vec!["cache", "help"],
+        vec!["cache", "clear", "help"],
     ] {
         assert!(
             Command::new(binary)
@@ -354,7 +373,7 @@ fn cli_and_lake_project() {
         .arg(&virtual_name)
         .output()
         .unwrap();
-    assert_eq!(invalid.status.code(), Some(254));
+    assert_eq!(invalid.status.code(), Some(252));
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("--stdin-filename requires"));
 
     // The import wrapped in nested, inline trivia must still be stamped. A stale
@@ -379,9 +398,13 @@ fn proof_and_comment_golden() {
 #[test]
 fn formatter_adapter_source() {
     let source = include_str!("../native/Format.lean");
-    let first = format_document(source, 100, None).unwrap();
-    assert!(first.kept.iter().all(|k| !k.verbatim), "{:?}", first.kept);
-    let second = format_document(&first.source, 100, None).unwrap();
+    let first = format_document(source, 100).unwrap();
+    assert!(
+        first.kept.iter().all(|k| k.mode != KeptMode::Source),
+        "{:?}",
+        first.kept
+    );
+    let second = format_document(&first.source, 100).unwrap();
     assert_eq!(second.source, first.source);
 }
 
@@ -415,25 +438,6 @@ fn notation_can_reference_unelaborated_declaration() {
         "namespace Local\ndef combine := Nat.add\ninfixl:65 \" +++ \" => combine\n#check 1+++2\nend Local\n",
         80,
     );
-}
-
-#[test]
-fn groups_count_their_following_context() {
-    use serde_json::json;
-    let doc = json!([
-        "append",
-        [
-            "group",
-            [
-                "append",
-                ["text", "123456"],
-                ["append", ["line"], ["text", "789"]]
-            ],
-            false
-        ],
-        ["text", " tail"]
-    ]);
-    assert_eq!(leanwisp::render(&doc, 12), "123456\n789 tail\n");
 }
 
 #[test]
@@ -569,7 +573,7 @@ fn style_guide_blocks() {
 #[test]
 fn unsupported_and_disabled_commands_keep_their_source() {
     let source = "import Lean\nsyntax \"twice! \" term : term\nmacro_rules\n  | `(twice! $x) => `($x  +  $x)\ndef a:Nat:=twice! 3\n-- leanwisp: off\ndef   keep  :  Nat:=1\n-- leanwisp: on\ndef b:Nat:=2\n";
-    let result = format_document(source, 100, None).unwrap();
+    let result = format_document(source, 100).unwrap();
     assert!(result.source.contains("`($x  +  $x)"), "{}", result.source);
     assert!(
         result.source.contains("def a : Nat := twice! 3"),
@@ -586,10 +590,15 @@ fn unsupported_and_disabled_commands_keep_their_source() {
         "{}",
         result.source
     );
-    let lines: Vec<_> = result.kept.iter().map(|k| (k.line, k.verbatim)).collect();
-    assert_eq!(lines, vec![(3, true), (7, true)], "{:?}", result.kept);
+    let lines: Vec<_> = result.kept.iter().map(|k| (k.line, k.mode)).collect();
     assert_eq!(
-        format_document(&result.source, 100, None).unwrap().source,
+        lines,
+        vec![(3, KeptMode::Source), (7, KeptMode::Source)],
+        "{:?}",
+        result.kept
+    );
+    assert_eq!(
+        format_document(&result.source, 100).unwrap().source,
         result.source
     );
 }
@@ -811,7 +820,7 @@ fn structure_update_fields_align_after_with() {
             .join(" "),
         fields.join(", "),
     );
-    let result = format_document(&source, 100, None).unwrap();
+    let result = format_document(&source, 100).unwrap();
     assert!(result.kept.is_empty(), "{:?}", result.kept);
     assert!(
         result.source.ends_with(
@@ -947,9 +956,11 @@ fn cache_validates_entries_permissions_xdg_fallback_and_stale_cleanup() {
         );
     }
 
-    let stale = cache_root.join("0.0.0+stale");
+    let stale = cache_root.join("0.0.0+0123456789abcdef");
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(stale.join("old.json"), "{}").unwrap();
+    let foreign = cache_root.join("notes+todo");
+    std::fs::create_dir_all(&foreign).unwrap();
     let tampered = std::fs::read_to_string(&entry_path)
         .unwrap()
         .replace("def a : Nat := 1\\n", "def tampered : Nat := 999\\n");
@@ -970,6 +981,7 @@ fn cache_validates_entries_permissions_xdg_fallback_and_stale_cleanup() {
         "def a : Nat := 1\n"
     );
     assert!(!stale.exists());
+    assert!(foreign.exists());
 
     for bad_xdg in ["", "rel-cache"] {
         let out3 = Command::new(bin)
@@ -1010,7 +1022,7 @@ fn disabled_blocks_id_run_do_large_fill_and_string_comment_markers() {
         "-- leanwisp: on\n",
         "def after:Nat:=2\n",
     );
-    let doc = format_document(disabled, 80, None).unwrap();
+    let doc = format_document(disabled, 80).unwrap();
     assert_eq!(doc.kept.len(), 1);
     assert!(
         doc.source
@@ -1267,6 +1279,302 @@ fn cli_table_output_partial_paths_errors_config_bounds_and_broken_pipe() {
         "status={paths_status:?}, stderr={paths_err}"
     );
     assert!(!paths_err.contains("panicked"), "{paths_err}");
+}
+
+fn leanwisp(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_leanwisp"))
+        .current_dir(dir)
+        .env("XDG_CACHE_HOME", dir.join("xdg"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json(output: &std::process::Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+}
+
+#[test]
+fn options_that_cannot_be_combined_are_usage_errors() {
+    let dir = TempDir::new("usage");
+    std::fs::write(dir.join("A.lean"), "def a:Nat:=1\n").unwrap();
+    for args in [
+        &["source", "check-source", "--file", "A.lean", "--write"][..],
+        &["source", "check-source", "--file", "A.lean", "--no-write"],
+        &["source", "format-source", "--source", "def a:=1", "--write"],
+        &["source", "format-source", "--stdin", "--write"],
+        &["source", "format-source", "--stdin", "--file", "A.lean"],
+        &[
+            "source",
+            "format-source",
+            "--file",
+            "A.lean",
+            "--stdin-filename",
+            "B.lean",
+        ],
+        &[
+            "--output",
+            "table",
+            "source",
+            "format-source",
+            "--file",
+            "A.lean",
+            "--diff",
+        ],
+    ] {
+        let output = leanwisp(&dir, args);
+        assert_eq!(output.status.code(), Some(252), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+    let help = leanwisp(&dir, &["source", "check-source", "--help"]);
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("--write"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("A.lean")).unwrap(),
+        "def a:Nat:=1\n"
+    );
+}
+
+#[test]
+fn diff_and_stdin_report_the_changes() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new("diff");
+    std::fs::write(dir.join("A.lean"), "def a : Nat := 1\ndef b:Nat:=2\n").unwrap();
+    std::fs::write(dir.join("B.lean"), "def c : Nat := 3\n").unwrap();
+    let expected = "--- A.lean\n+++ A.lean\n@@ -1,2 +1,2 @@\n def a : Nat := 1\n-def b:Nat:=2\n+def b : Nat := 2\n";
+    let text = |args: &[&str]| {
+        let output = leanwisp(&dir, &[&["--output", "text", "source"], args].concat());
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            output.status.code(),
+        )
+    };
+    let one = ["--diff", "--file", "A.lean"];
+    let both = ["--diff", "--paths", "A.lean", "B.lean"];
+    for (command, status) in [("check-source", Some(254)), ("format-source", Some(0))] {
+        for input in [&one[..], &both] {
+            assert_eq!(
+                text(&[&[command], input].concat()),
+                (expected.to_owned(), status)
+            );
+        }
+    }
+    let report = json(&leanwisp(
+        &dir,
+        &[&["source", "format-source"], &both[..]].concat(),
+    ));
+    assert_eq!(report["Files"][0]["Diff"], expected, "{report}");
+    assert_eq!(report["Files"][1]["Diff"], "", "{report}");
+    let plain = json(&leanwisp(
+        &dir,
+        &["source", "format-source", "--file", "A.lean"],
+    ));
+    assert!(plain.get("Diff").is_none(), "{plain}");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leanwisp"))
+        .args(["--output", "text", "source", "format-source", "--no-cache"])
+        .args(["--stdin", "--stdin-filename"])
+        .arg(dir.join("New.lean"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"def d:Nat:=4\n").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.stdout, b"def d : Nat := 4\n");
+}
+
+#[test]
+fn cache_dir_and_cache_clear_touch_only_cache_entries() {
+    let dir = TempDir::new("cache-clear");
+    std::fs::write(dir.join("A.lean"), "def a:Nat:=1\n").unwrap();
+    std::fs::create_dir_all(dir.join("own/keep+me")).unwrap();
+    std::fs::write(dir.join("own/data.json"), "{}").unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir.join("own"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let format = [
+        "source",
+        "format-source",
+        "--file",
+        "A.lean",
+        "--cache-dir",
+        "own",
+    ];
+    assert!(leanwisp(&dir, &format).status.success());
+    assert_eq!(names().len(), 3, "{:?}", names());
+    assert!(!dir.join("xdg").exists());
+
+    let report = json(&leanwisp(&dir, &["cache", "clear", "--cache-dir", "own"]));
+    assert_eq!(report["Removed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(names(), ["data.json", "keep+me"]);
+    // Clearing an empty or missing cache succeeds.
+    for cache in ["own", "missing"] {
+        let report = json(&leanwisp(&dir, &["cache", "clear", "--cache-dir", cache]));
+        assert_eq!(report["Removed"].as_array().unwrap().len(), 0, "{report}");
+    }
+
+    // The configuration turns the cache off, and --cache turns it on again.
+    std::fs::write(dir.join("leanwisp.toml"), "cache = false\n").unwrap();
+    assert!(leanwisp(&dir, &format).status.success());
+    assert_eq!(names().len(), 2);
+    assert!(
+        leanwisp(&dir, &[&format[..], &["--cache"]].concat())
+            .status
+            .success()
+    );
+    assert_eq!(names().len(), 3);
+}
+
+#[test]
+fn configuration_excludes_paths_and_sets_jobs_and_timeout() {
+    let dir = TempDir::new("exclude");
+    for file in [
+        "A.lean",
+        "Generated.lean",
+        "vendor/V.lean",
+        "vendored/W.lean",
+        "sub/X.lean",
+        "sub/skip/Y.lean",
+        "sub/vendor/Z.lean",
+    ] {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "def a : Nat := 1\n").unwrap();
+    }
+    std::fs::write(
+        dir.join("leanwisp.toml"),
+        "exclude = [\"vendor\", \"./Generated.lean\", \"sub/X.lean\"]\njobs = 1\ntimeout = 60\n",
+    )
+    .unwrap();
+    // The nearest configuration applies alone.
+    std::fs::write(dir.join("sub/leanwisp.toml"), "exclude = [\"skip\"]\n").unwrap();
+    let files = |args: &[&str]| {
+        let args = [&["source", "check-source", "--no-cache", "--paths"], args].concat();
+        let report = json(&leanwisp(&dir, &args));
+        report["Files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["Path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        files(&["."]),
+        [
+            "./A.lean",
+            "./sub/X.lean",
+            "./sub/vendor/Z.lean",
+            "./vendored/W.lean"
+        ]
+    );
+    // A path given on the command line is formatted.
+    assert_eq!(files(&["vendor", "Generated.lean"]), ["Generated.lean"]);
+    assert_eq!(files(&["vendor/V.lean"]), ["vendor/V.lean"]);
+
+    for (text, message) in [
+        ("exclude = [\"../other\"]\n", "exclude"),
+        ("exclude = [\"\"]\n", "exclude"),
+        ("exclude = [\"/abs\"]\n", "exclude"),
+        ("timeout = 0\n", "timeout"),
+        ("jobs = \"many\"\n", "jobs"),
+    ] {
+        std::fs::write(dir.join("leanwisp.toml"), text).unwrap();
+        let output = leanwisp(&dir, &["source", "check-source", "--file", "A.lean"]);
+        assert_eq!(output.status.code(), Some(254), "{text}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("leanwisp.toml") && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn fail_fast_skips_the_remaining_files_and_progress_goes_to_stderr() {
+    let dir = TempDir::new("fail-fast");
+    std::fs::write(dir.join("A.lean"), "def broken :=\n").unwrap();
+    for name in ["B.lean", "C.lean"] {
+        std::fs::write(dir.join(name), "def a:Nat:=1\n").unwrap();
+    }
+    let args = [
+        "source",
+        "format-source",
+        "--no-cache",
+        "--write",
+        "--jobs",
+        "1",
+        "--paths",
+        ".",
+    ];
+    let output = leanwisp(&dir, &[&args[..], &["--fail-fast", "--progress"]].concat());
+    assert_eq!(output.status.code(), Some(254));
+    let report = json(&output);
+    let done = report["Files"].as_array().unwrap().len();
+    assert_eq!(report["Skipped"], 3 - done, "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[1/3] "), "{stderr}");
+    assert!(stderr.contains("error ./A.lean"), "{stderr}");
+
+    let output = leanwisp(&dir, &args);
+    assert_eq!(output.status.code(), Some(254));
+    assert_eq!(json(&output)["Skipped"], 0);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("[1/3]"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("C.lean")).unwrap(),
+        "def a : Nat := 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hanging_adapter_times_out_and_another_toolchain_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("timeout");
+    let adapter = dir.join("adapter");
+    std::fs::write(&adapter, "#!/bin/sh\nread _\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("A.lean"), "def a:Nat:=1\n").unwrap();
+    let run = |adapter: &std::path::Path, args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_leanwisp"))
+            .current_dir(&dir)
+            .env("LEANWISP_SYNTAX", adapter)
+            .env_remove("LEAN_SYSROOT")
+            .args(["source", "format-source", "--no-cache", "--file", "A.lean"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let started = std::time::Instant::now();
+    let (status, stderr) = run(&adapter, &["--timeout", "1"]);
+    assert_eq!(status, Some(254));
+    assert!(stderr.contains("within 1 s"), "{stderr}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+
+    let (status, stderr) = run(&adapter, &["--timeout", "0"]);
+    assert_eq!(status, Some(254));
+    assert!(stderr.contains("between 1 and 3600"), "{stderr}");
+
+    let (status, stderr) = run(&dir.join("missing"), &[]);
+    assert_eq!(status, Some(254));
+    assert!(stderr.contains("LEANWISP_SYNTAX"), "{stderr}");
+
+    std::fs::write(dir.join("lakefile.toml"), "name = \"old\"\n").unwrap();
+    std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.20.0\n").unwrap();
+    let (status, stderr) = run(&adapter, &[]);
+    assert_eq!(status, Some(254));
+    assert!(stderr.contains("leanprover/lean4:v4.20.0"), "{stderr}");
 }
 
 #[test]

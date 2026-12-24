@@ -526,6 +526,110 @@ leanfran::lean! {
           ranges.Pairwise fun earlier later => earlier.2 ≤ later.1 :=
       ⟨fun range hmem => (rangesFrom_bounds length ranges 0 h range hmem).2,
         rangesFrom_sorted length ranges 0 h⟩
+
+    theorem mem_differingFrom (a b : List String) :
+        ∀ index i, i ∈ differingFrom index [] a b ↔
+          index ≤ i ∧ i - index < a.length ∧ i - index < b.length ∧ a[i - index]? ≠ b[i - index]? := by
+      induction a generalizing b with
+      | nil => intro index i; simp [differingFrom]
+      | cons x xs ih =>
+        intro index i
+        cases b with
+        | nil => simp [differingFrom]
+        | cons y ys =>
+          unfold differingFrom
+          rw [differingFrom_append, List.mem_append, ih ys (index + 1) i]
+          by_cases hi : i = index
+          . subst hi
+            have hself : ¬ i + 1 ≤ i := by omega
+            by_cases hxy : x = y <;> simp [hxy, hself]
+          . by_cases hlt : i < index
+            . have h1 : ¬ index ≤ i := by omega
+              have h2 : ¬ index + 1 ≤ i := by omega
+              by_cases hxy : x = y <;> simp [hxy, h1, h2, hi]
+            . have hs : i - index = (i - (index + 1)) + 1 := by omega
+              have h1 : index ≤ i := by omega
+              have h2 : index + 1 ≤ i := by omega
+              rw [hs]
+              by_cases hxy : x = y <;> simp [hxy, h1, h2, hi]
+
+    /-- The blamed commands are those whose trees differ. -/
+    theorem mem_differing (a b : List String) (i : Nat) :
+        i ∈ differing a b ↔ i < a.length ∧ i < b.length ∧ a[i]? ≠ b[i]? := by
+      simpa [differing] using mem_differingFrom a b 0 i
+
+    theorem blame_same_count (header header' : String) (a b : List String)
+        (hlen : a.length = b.length) (h : a ≠ b) :
+        blame (header :: a) (header' :: b) = .commands (differing a b) := by
+      simp only [blame, commandTrees, List.drop_succ_cons, List.drop_zero]
+      split
+      next hd => exact absurd (differingFrom_nil a b 0 hlen hd) h
+      next hd => rw [hd]; simp only [hlen, ite_true]
+
+    theorem differingFrom_common (common a b : List String) :
+        ∀ index, differingFrom index [] (common ++ a) (common ++ b) =
+          differingFrom (index + common.length) [] a b := by
+      induction common with
+      | nil => intro index; simp
+      | cons x xs ih =>
+        intro index
+        simp only [List.cons_append, differingFrom, ite_true, List.length_cons]
+        rw [ih]
+        congr 1
+        omega
+
+    /-- When commands were lost or added, only the first difference is reliable. -/
+    theorem blame_first (header header' x y : String) (common a b : List String) (hxy : x ≠ y)
+        (hlen : a.length ≠ b.length) :
+        blame (header :: (common ++ x :: a)) (header' :: (common ++ y :: b)) =
+          .commands [common.length] := by
+      have hne : (common ++ x :: a).length ≠ (common ++ y :: b).length := by
+        simp only [List.length_append, List.length_cons]
+        omega
+      simp only [blame, commandTrees, List.drop_succ_cons, List.drop_zero, differing,
+        differingFrom_common]
+      unfold differingFrom
+      rw [differingFrom_append]
+      simp [hxy, hlen]
+
+    /-- When one side only ends earlier, the last common command is blamed. -/
+    theorem blame_shorter (header header' : String) (common rest : List String)
+        (hcommon : common ≠ []) (hrest : rest ≠ []) :
+        blame (header :: common) (header' :: (common ++ rest)) = .commands [common.length - 1] ∧
+          blame (header :: (common ++ rest)) (header' :: common) = .commands [common.length - 1] := by
+      have h1 := differingFrom_common common [] rest 0
+      have h2 := differingFrom_common common rest [] 0
+      simp only [List.append_nil] at h1 h2
+      have hl : rest.length ≠ 0 := fun h => hrest (List.length_eq_zero_iff.mp h)
+      constructor <;>
+        simp [blame, commandTrees, differing, h1, h2, differingFrom, hcommon, hrest, hl]
+
+    /-- Escalations are recorded in the order in which they happen. -/
+    theorem escalateOne_prefix (keep next : Keep) (index : Nat)
+        (h : escalateOne keep index = some next) :
+        keep.lines <+: next.lines ∧ keep.verbatim <+: next.verbatim := by
+      unfold escalateOne at h
+      split at h <;> cases h <;> simp
+
+    theorem rangesFrom_complete (length : Nat) (ranges : List (Nat × Nat)) :
+        ∀ previous, (∀ range ∈ ranges, previous ≤ range.1 ∧ range.1 ≤ range.2 ∧ range.2 ≤ length) →
+          ranges.Pairwise (fun a b => a.2 ≤ b.1) → rangesFrom length previous ranges = true := by
+      induction ranges with
+      | nil => intro _ _ _; rfl
+      | cons range rest ih =>
+        intro previous hall hsorted
+        have hrange := hall range (List.mem_cons_self ..)
+        rw [List.pairwise_cons] at hsorted
+        have := ih range.2 (fun next hnext =>
+          have hbounds := hall next (List.mem_cons_of_mem _ hnext)
+          ⟨hsorted.1 next hnext, hbounds.2⟩) hsorted.2
+        simp [rangesFrom, hrange, this]
+
+    /-- Ranges in order, without overlap and inside the source are accepted. -/
+    theorem validRanges_complete (length : Nat) (ranges : List (Nat × Nat))
+        (hall : ∀ range ∈ ranges, range.1 ≤ range.2 ∧ range.2 ≤ length)
+        (hsorted : ranges.Pairwise fun a b => a.2 ≤ b.1) : validRanges length ranges = true :=
+      rangesFrom_complete length ranges 0 (fun range h => ⟨Nat.zero_le _, hall range h⟩) hsorted
     "#
 }
 

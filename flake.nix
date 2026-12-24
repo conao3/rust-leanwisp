@@ -30,6 +30,7 @@
         let
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           leanfran = inputs.leanfran.packages.${system}.leanfran;
+          cargoLeanfran = inputs.leanfran.packages.${system}.cargo-leanfran;
           syntax = pkgs.stdenv.mkDerivation {
             pname = "leanwisp-syntax";
             inherit version;
@@ -71,6 +72,7 @@
               pkgs.gnumake
               pkgs.python315
               leanfran
+              cargoLeanfran
               inputs.leankeel.packages.${system}.default
             ];
             LEANFRAN_CLI = "${leanfran}/bin/leanfran";
@@ -81,25 +83,23 @@
             inherit version;
             src = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = pkgs.lib.fileset.difference (pkgs.lib.fileset.unions [
-                ./.leanfran
+              fileset = pkgs.lib.fileset.unions [
+                ./.leanfran/rust/cache
                 ./Cargo.lock
                 ./Cargo.toml
                 ./build.rs
                 ./flake.lock
-                ./lean
                 ./lean-toolchain
                 ./native/Format.lean
                 ./native/lake-manifest.json
                 ./native/lakefile.toml
                 ./src
                 ./tests
-              ]) (pkgs.lib.fileset.maybeMissing ./lean/.lake);
+              ];
             };
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];
             nativeCheckInputs = [ pkgs.lean4 ];
-            LEANFRAN_OFFLINE = "1";
             LEANWISP_SYNTAX = "${syntax}/bin/leanwisp-syntax";
             postInstall = "wrapProgram $out/bin/leanwisp --set LEANWISP_SYNTAX ${syntax}/bin/leanwisp-syntax --prefix PATH : ${
               pkgs.lib.makeBinPath [ pkgs.lean4 ]
