@@ -362,9 +362,18 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(prefix: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("leanwisp-{prefix}-{}", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
-        TempDir(path.canonicalize().unwrap())
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir();
+        loop {
+            let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("leanwisp-{prefix}-{}-{ticket}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return TempDir(path.canonicalize().unwrap()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create {}: {e}", path.display()),
+            }
+        }
     }
 
     fn file(&self, name: &str, mode: u32) -> PathBuf {
@@ -482,6 +491,37 @@ fn a_silent_or_unread_adapter_is_stopped_at_the_time_limit() {
         (output.stdout, output.status.code()),
         (b"out\n".to_vec(), Some(3))
     );
+}
+
+#[test]
+fn descendants_of_an_exited_child_are_killed() {
+    let dir = TempDir::new("descendants");
+    let script = |marker: &str| {
+        let marker = dir.0.join(marker);
+        format!(
+            "(sleep 2; : > '{}') > /dev/null & echo out",
+            marker.display()
+        )
+    };
+
+    let mut command = Command::new("sh");
+    command.args(["-c", &script("output")]);
+    let output = process::output_within(&mut command, Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"out\n");
+
+    let mut adapter = mock_adapter(&script("pool"));
+    assert!(process::exited(&mut adapter.child, true).unwrap());
+    assert!(process::exited(&mut adapter.child, false).unwrap());
+    let mut pool = Pool::default();
+    pool.put(None, adapter);
+    assert!(pool.adapters.is_empty());
+
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!dir.0.join("output").exists());
+    assert!(!dir.0.join("pool").exists());
 }
 
 #[test]

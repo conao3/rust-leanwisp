@@ -1,6 +1,6 @@
 //! Child processes that must answer within a time limit.
 
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -51,6 +51,35 @@ pub(crate) fn kill(pid: u32) {
     let _ = pid;
 }
 
+/// Whether `child` has exited, waiting for its exit when `block` is set.
+///
+/// The child is not reaped, so its process group can still be killed.
+pub(crate) fn exited(child: &mut Child, block: bool) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let options = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
+        loop {
+            // `si_pid` stays 0 when `WNOHANG` finds the child running.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe { libc::waitid(libc::P_PID, child.id(), &mut info, options) } == 0 {
+                return Ok(unsafe { info.si_pid() } != 0);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if block {
+            child.wait().map(|_| true)
+        } else {
+            child.try_wait().map(|status| status.is_some())
+        }
+    }
+}
+
 /// Run `exchange`, killing the process group of `child` when it takes longer than `limit`.
 /// The kill closes the pipes of the child, which ends a blocked read or write.
 /// Returns whether the limit was reached.
@@ -70,13 +99,29 @@ pub(crate) fn within<T>(child: u32, limit: Duration, exchange: impl FnOnce() -> 
     })
 }
 
-struct Reaper(Child);
+struct Reaper {
+    child: Child,
+    reaped: bool,
+}
+
+impl Reaper {
+    /// Wait for the child to exit, kill what is left of its process group and reap it.
+    fn finish(mut self) -> std::io::Result<ExitStatus> {
+        exited(&mut self.child, true)?;
+        kill(self.child.id());
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
 
 impl Drop for Reaper {
     fn drop(&mut self) {
-        kill(self.0.id());
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if !self.reaped {
+            kill(self.child.id());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -84,16 +129,17 @@ impl Drop for Reaper {
 /// Its standard error is discarded.
 pub fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<Output>> {
     isolate(command);
-    let mut child = Reaper(
-        command
+    let mut reaper = Reaper {
+        child: command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?,
-    );
+        reaped: false,
+    };
     let mut stdout = Vec::new();
-    let mut pipe = child.0.stdout.take();
-    let (read, expired) = within(child.0.id(), limit, || {
+    let mut pipe = reaper.child.stdout.take();
+    let (read, expired) = within(reaper.child.id(), limit, || {
         use std::io::Read;
         pipe.as_mut()
             .map_or(Ok(0), |pipe| pipe.read_to_end(&mut stdout))
@@ -102,7 +148,7 @@ pub fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<
         return Ok(None);
     }
     read?;
-    let status = child.0.wait()?;
+    let status = reaper.finish()?;
     Ok(Some(Output {
         status,
         stdout,

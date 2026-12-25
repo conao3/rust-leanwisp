@@ -324,7 +324,8 @@ impl Pool {
     }
 
     pub(crate) fn put(&mut self, project: Option<&Path>, mut adapter: Adapter) {
-        if adapter.synchronized && matches!(adapter.child.try_wait(), Ok(None)) {
+        // The check does not reap the child: dropping the adapter kills its process group.
+        if adapter.synchronized && matches!(process::exited(&mut adapter.child, false), Ok(false)) {
             if let Some(existing) = self
                 .adapters
                 .iter()
